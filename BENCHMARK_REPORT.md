@@ -1,0 +1,174 @@
+# ROCmFPX Engine — Qwen4-35B-A3B Full Verification & Reproducibility Report
+
+- **Engine**: Standalone, model-agnostic AMD ROCmFPX / ROCmTrellis inference engine (`ROCmFPX-Engine`)
+- **Hardware**: 2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6 / 640 GB/s each, PCIe Gen5 x16 P2P=ON, RCCL 34.83 GB/s), AMD Ryzen Threadripper 9980X (64C/128T), NVMe SSD
+- **Methodology**: Strictly one GPU job at a time. **5 timed repetitions (`--reps 5`)** per configuration reporting **median throughput, median latency, mean, and sample stdev**. `1× R9700` ran on clean idle `HIP device 0` (`PCI 0000:c3:00.0`); Tier-1 System RAM offload ran on busy desktop `HIP device 1` (`PCI 0000:23:00.0`, preserving background services untouched).
+
+---
+
+## 1. Model Quality & Size Verification (Official EvalPlus HumanEval / HumanEval+ + WikiText-2 PPL + BF16 KLD)
+
+Evaluated directly inside the post-Sprint-6 `rocmfpx-engine` (`--server` with exact GGUF Qwen4 chat template, greedy decoding, thinking OFF, MTP `K=5`, `max_tokens=1024`, `cache_prompt=false`):
+- **Official EvalPlus (`evalplus==0.3.1`, `scripts/run_humaneval_plus.py`)**: all 164 problems formatted with `OpenAIChatDecoder`'s canonical prompt, tree-sitter `evalplus.sanitize`, and scored by official `evalplus.evaluate` on both **HumanEval (base)** and **HumanEval+ (80× expanded edge-case suite)**.
+- **Built-in FP32 WikiText-2 PPL** (`--ppl wiki.test.raw --chunks 32`, 8,192 scored tokens, exact FP32 cross-entropy) alongside 32-chunk BF16 KLD vs full unquantized 68 GiB BF16 (`PPL = 6.0325 ± 0.1724`):
+
+| Quant (`Qwen4-35B-A3B`) | Disk Size *(incl. 19.67 GiB SSD PLE)* | Engine VRAM (`1×` / `2× TP`) | **HumanEval (base) Pass@1** | **HumanEval+ (80×) Pass@1** | EvalPlus Agg / Med Speed *(1× MTP K=5)* | Built-In WikiText-2 PPL *(32 chunks)* | Mean KLD vs BF16 | Top-1 BF16 Match |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Unquantized BF16 (ref)* | 106 GiB | ~68 GiB | — | — | — | `6.0325 ± 0.1724` | `0.0000` | `100.00%` |
+| **`Q4_T_ROCMFPX-ldlq-had256`** | 37.91 GiB | `19.20 GiB` / `10.43 + 10.41 GiB` | **`153 / 164 (93.29%)`** | **`147 / 164 (89.63%)`** | `226.7 / 230.8 tok/s` *(281.2s)* | **`6.0040 ± 0.1741`** *(Sprint 6)* | **`0.0557`** | **`90.78%`** |
+| **`Q4_0_ROCMI4`** | 37.67 GiB | `18.96 GiB` / `10.14 + 10.12 GiB` | **`154 / 164 (93.90%)`** | **`145 / 164 (88.41%)`** | **`281.7 / 297.4 tok/s`** *(198.9s)* | **`6.3951 ± 0.1873`** *(Sprint 6; llama.cpp: `6.3893`)* | `0.1742` | `83.97%` |
+| **`Q3_T_ROCMFPX-ldlq-had256`** | 33.84 GiB | `15.10 GiB` / `8.30 + 8.28 GiB` | `148 / 164 (90.24%)`* | *not run* | `256.8 tok/s`* | **`6.0844 ± 0.1775`** *(Sprint 6)* | **`0.1133`** | **`87.27%`** |
+
+*(\*`Q3_T` HumanEval base score is from the earlier raw CLI `--eval-prompts` run at `max_tokens=512`, before the official `evalplus` chat-template & tree-sitter harness.)*
+
+*(Takeaway: Both flagship quants clear **`93%+`** on official HumanEval and **`88.4%–89.6%`** on the brutal 80× expanded HumanEval+ suite! `Q4_T_ROCMFPX-ldlq-had256` edges ahead by `+1.22 pp` (`2` problems out of `164`) on strict HumanEval+ edge cases, while **`Q4_0_ROCMI4`** actually passes `1` more base problem (`154/164`) and runs **+24.3% faster aggregate (+28.8% median)** end-to-end across all 164 problems.)*
+
+---
+
+## 2. Prefill & Decode Scaling (`1× R9700` vs `2× R9700 TP`, 5 Reps Each)
+
+### 2A. `Qwen4-35B-A3B-Q4_0_ROCMI4` — Prefill Scaling (`PP2048` → `PP65536`, `--batch 4096`, Post-Sprint-6)
+*(Sprint 6 Prefill Overhaul: 100% GPU zero-sync MoE prefix-sum + tile builder + fused direct-Q8 epilogue + `uint4` BF16 reduce; 4-warp block-recursive 16×16 WMMA GDN WY inversion + direct BF16 `W` + `NW=8` `uint4` persistent WMMA GDN scan; Layer-0-overlapped 8-thread parallel PLE_IO + async SDMA copy; native RDNA4 8-warp FP16-WMMA FlashAttention-2 with `BQ=128, BKV=64`, XOR-swizzled 32 KB LDS & reverse causal scheduling; fused 4-warp BF16-WMMA HC up-projection + sigmoid pre-mix; mega-fused prefill shared expert. `20.92 GiB` 1× VRAM, `11.51 + 11.47 GiB` 2× VRAM at 64K context.)*
+
+| Context | `1× R9700` Median tok/s *(mean ± stdev)* | `1×` Median TTFT *(vs pre-S6)* | `2× R9700 TP` Median tok/s *(mean ± stdev)* | `2×` Median TTFT *(vs pre-S6)* | `2× / 1×` Scaling |
+|---|---:|---:|---:|---:|---:|
+| **PP2048** | **7,896.50** *(7,890.15 ± 13.14)* | 259.36 ± 0.43 ms *(**+17.0%** vs 6,748)* | **11,266.62** *(11,266.15 ± 5.19)* | **181.78 ± 0.08 ms** *(**+17.6%** vs 9,579)* | **1.43×** |
+| **PP4096** | **7,718.17** *(7,717.39 ± 7.66)* | 530.70 ± 0.53 ms | **11,530.93** *(11,532.20 ± 9.13)* | **355.22 ± 0.28 ms** *(peak 11,544)* | **1.49×** |
+| **PP8192** | **7,309.88** *(7,309.08 ± 2.63)* | 1,120.67 ± 0.40 ms *(**+17.2%** vs 6,238)* | **10,966.40** *(10,966.33 ± 2.76)* | **747.01 ± 0.19 ms** *(**+17.2%** vs 9,354)* | **1.50×** |
+| **PP20480** | **6,266.44** *(6,267.83 ± 12.46)* | 3,268.20 ± 6.49 ms *(**+15.9%** vs 5,407)* | **9,490.94** *(9,490.76 ± 5.07)* | **2,157.85 ± 1.15 ms** *(**+13.6%** vs 8,356)* | **1.51×** |
+| **PP32768** | **5,484.48** *(5,485.64 ± 3.70)* | 5,974.68 ± 4.03 ms *(**+15.3%** vs 4,759)* | **8,365.98** *(8,364.87 ± 11.10)* | **3,916.82 ± 5.20 ms** *(**+11.1%** vs 7,529)* | **1.53×** |
+| **PP65536** | **4,148.42** *(4,151.84 ± 9.91)* | 15,797.81 ± 37.61 ms *(**+13.8%** vs 3,647)* | **6,378.24** *(6,375.30 ± 7.62)* | **10,274.94 ± 12.29 ms** *(**+6.9%** vs 5,966)* | **1.54×** |
+
+### 2B. `Qwen4-35B-A3B-Q4_0_ROCMI4` — Generation Scaling (`TG128`, `TG256`, `TG512` at `PP2048`, 5 Reps)
+
+| Gen Len | `1× R9700` Median tok/s *(mean ± stdev)* | `1×` Median Lat | `2× R9700 TP` Median tok/s *(mean ± stdev)* | `2×` Median Lat |
+|---|---:|---:|---:|---:|
+| **TG128** | **140.88** *(140.77 ± 0.37)* | 901.49 ± 2.40 ms | **139.87** *(139.61 ± 0.52)* | 907.98 ± 3.42 ms |
+| **TG256** | **142.28** *(142.07 ± 0.44)* | 1,792.22 ± 5.56 ms | **139.74** *(139.73 ± 0.04)* | 1,824.83 ± 0.46 ms |
+| **TG512** | **142.15** *(142.13 ± 0.05)* | 3,594.82 ± 1.23 ms | **139.45** *(139.45 ± 0.04)* | 3,664.36 ± 1.09 ms |
+
+*(Single-GPU plain decode `142.28 tok/s` beats TensorFold's `140.0 tok/s` C1 baseline at `18.96 GiB` vs `31.1 GB` VRAM; 2× TP hits `9,605.80 tok/s` median at `pp2048/tg512`.)*
+
+### 2C. All Three Qwen4 Quants — `1× R9700` vs `2× R9700 TP` Summary (5-Rep Medians, Post-Sprint-6)
+
+*(Includes Sprint 5A/5B decode & interconnect wins plus Sprint 6 GPU-side MoE routing/epilogue, 4-warp WMMA GDN WY + `NW=8` scan, Layer-0-overlapped PLE_IO, native FP16-WMMA FlashAttention-2, fused HC up+pre-mix WMMA, and mega-fused prefill shared expert. All three quants exceed `7,000 tok/s` on 1× R9700 and `10,277–11,531 tok/s` on 2× R9700 TP!)*
+
+| Quant | `1×` PP2048 / PP4096 / PP8192 / PP20480 | `2× TP` PP2048 / PP4096 / PP8192 / PP20480 / PP32768 | `1×` TG128 *(post-5A)* | `2× TP` TG128 *(post-5A)* | `1×` MTP (`K=5`, C++ Code) |
+|---|---:|---:|---:|---:|---:|
+| **`Q4_0_ROCMI4`** *(built-in MTP)* | **7,897 / 7,718 / 7,310 / 6,266** | **11,267 / 11,531 / 10,966 / 9,491 / 8,366** | **140.88** *(142.28 TG256)* | **139.87** | **251.39 tok/s** *(2× TP: **270.06**)* |
+| **`Q4_T_ROCMFPX-ldlq-had256`** *(ext. `-md` MTP)* | **7,019 / 6,978 / 6,624 / 5,743** | **10,278 / 10,647 / 10,149 / 8,817 / 7,872** | **109.80** *(+10.3% vs 99.53)* | **105.97** *(+12.0% vs 94.66)* | **210.20 tok/s** *(verify `15.90 ms/rnd`, `-16.1%`)* |
+| **`Q3_T_ROCMFPX-ldlq-had256`** *(ext. `-md` MTP)* | **7,089 / 7,003 / 6,650 / 5,764** | **10,393 / 10,641 / 10,168 / 8,886 / 7,890** | **112.66** *(+10.2% vs 102.26)* | **104.66** *(+11.8% vs 93.59)* | **204.82 tok/s** *(verify `15.75 ms/rnd`, `-13.0%`)* |
+
+---
+
+## 3. Speculative Decoding — All 7 Modes (5 Reps Each, `-n 256`, `Q4_0_ROCMI4`)
+
+### 3A. Novel C++ Quicksort Generation (Zero-Repetition Prompt, Built-In `blk.40` MTP)
+
+| Spec Mode | `1× R9700` Median tok/s *(± stdev)* | `1×` Speedup | `1×` Acc / Mean Len | `2× R9700 TP` Median tok/s *(± stdev)* | `2×` Speedup | `2×` Acc / Mean Len |
+|---|---:|---:|---:|---:|---:|---:|
+| `none` *(baseline)* | 141.23 ± 1.22 | 1.00× | — | 138.52 ± 0.78 | 1.00× | — |
+| **`mtp`** (`K=5`) | **251.39 ± 0.03** | **1.78×** | 67.5% / 4.34 | **270.06 ± 0.08** | **1.95×** | **77.8% / 4.83** |
+| **`mtp-greedy`** (`K=5`) | **251.33 ± 0.79** | **1.78×** | 67.5% / 4.34 | **268.35 ± 1.19** | **1.94×** | **77.8% / 4.83** |
+| **`dspark`** | **208.92 ± 0.11** | **1.48×** | 46.9% / 4.64 | **227.40 ± 0.15** | **1.64×** | 54.7% / 5.33 |
+| **`dflash2`** (`block=12`) | **206.58 ± 0.54** | **1.46×** | 46.7% / 4.57 | **229.97 ± 0.20** | **1.66×** | 55.6% / 5.33 |
+| **`hybrid`** | **205.89 ± 0.12** | **1.46×** | 44.0% / 3.71 | **245.04 ± 0.24** | **1.77×** | 62.7% / 4.41 |
+| **`dflash`** (`block=12`) | **202.66 ± 1.60** | **1.43×** | 45.3% / 4.49 | **226.83 ± 2.31** | **1.64×** | 54.3% / 5.33 |
+| `ngram` *(negative ctrl)* | 127.92 ± 0.22 | 0.91× | 4.5% / 1.44 | 130.75 ± 0.38 | 0.94× | 7.9% / 1.95 |
+
+*(Beats TensorFold's built-in MTP `217.8 tok/s` by **+15.4% on 1× R9700** and **+24.0% on 2× R9700 TP**. Note: TensorFold's `404.4 tok/s` requires a separate trained parallel block-diffusion DFlash2 drafter checkpoint, which is not present on disk.)*
+
+### 3B. Realistic C++ Code Refactor / Copy-Edit Workload (`-n 256`, 5 Reps)
+
+| Spec Mode | `1× R9700` Median tok/s *(± stdev)* | `1×` Speedup | Acc / Mean Len | `2× R9700 TP` Median tok/s *(± stdev)* | `2×` Speedup |
+|---|---:|---:|---:|---:|---:|
+| `none` *(baseline)* | 140.50 ± 1.08 | 1.00× | — | 138.60 ± 0.56 | 1.00× |
+| **`dflash2` (`block=15`)** | **336.75 ± 4.46** | **2.40×** | **78.4% / 9.14** | — | — |
+| **`mtp-greedy` (`K=5`)** | **327.16 ± 0.47** | **2.33×** | **95.5% / 5.69** | **315.39 ± 0.69** | **2.28×** |
+| `mtp-greedy` (`K=12`) | **315.23 ± 2.68** | **2.24×** | 69.5% / 9.14 | — | — |
+| `hybrid` | **228.20 ± 0.13** | **1.62×** | 36.1% / 4.57 | **230.46 ± 0.16** | **1.66×** |
+| `ngram` | **222.37 ± 0.22** | **1.58×** | 31.5% / 5.37 | **225.76 ± 1.06** | **1.63×** |
+
+---
+
+## 4. Storage & Memory Offloading: Cold NVMe vs Warm LRU vs Tier-1 System RAM (5 Reps Each)
+
+| Configuration (`Q4_0_ROCMI4`) | Active VRAM / Tier-1 RAM / Tier-2 SSD | Cache State | PP2048 Median *(TTFT)* | PP8192 Median *(TTFT)* | TG128 Median *(± stdev)* |
+|---|---|---|---|---|---|
+| `1× R9700` (`GPU[0]`) — NVMe PLE | `19.81 GiB` / `32 MiB` / `20.14 GiB` | **Cold NVMe** *(`DONTNEED`)* | 3,349.57 tok/s *(611.42 ± 9.14 ms)* | 4,317.12 tok/s *(1,897.56 ± 4.31 ms)* | **140.17 ± 0.04 tok/s** |
+| `1× R9700` (`GPU[0]`) — NVMe PLE | `19.81 GiB` / `32 MiB` / `20.14 GiB` | **Warm LRU** *(Pinned RAM)* | **6,679.53 tok/s** *(306.61 ± 0.24 ms, **2.00×**)* | **6,163.24 tok/s** *(1,329.17 ± 0.55 ms, **1.43×**)* | **140.98 ± 0.41 tok/s** |
+| Busy `GPU[1]` + **Tier-1 RAM Offload** | `16.18 GiB` / **`2.81 GiB`** / `20.14 GiB` | **Cold NVMe** + RAM DMA | 2,596.50 tok/s *(788.75 ± 3.42 ms)* | — | **70.54 ± 0.04 tok/s** |
+| Busy `GPU[1]` + **Tier-1 RAM Offload** | `16.18 GiB` / **`2.81 GiB`** / `20.14 GiB` | **Warm LRU** + RAM DMA | **4,257.19 tok/s** *(481.07 ± 0.28 ms, **1.64×**)* | — | **70.70 ± 0.01 tok/s** |
+
+---
+
+## 5. OpenAI-Compatible `--server` Mode & Live `pi` Coding Agent Integration
+
+Added a zero-dependency HTTP/1.1 + SSE OpenAI server directly inside `rocmfpx-engine` (`src/server.cpp`, `include/rocmfpx/server.hpp`) wired into `pi` (`~/.pi/agent/models.json`, provider `rocmfpx-local`):
+
+- **Endpoints**: `/health`, `/v1/models`, `/v1/chat/completions` (both SSE `stream: true` and non-streaming).
+- **Exact Qwen4 Chat & Tool Calling**: Implements the exact GGUF `tokenizer.chat_template` (`Reasoning effort is set to <effort>.`, `# Tools`, XML `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` plus JSON fallback, schema-aware JSON argument typing, UTF-8 safe streaming, `<think>...</think>` mapped to `reasoning_content`).
+- **Full Sampling + MTP Speculative Decoding**: Greedy (`temperature: 0`) uses built-in/external MTP `K=5` spec decoding; sampled requests support `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, and stop strings.
+- **Exact Multi-Turn KV + GDN + PLE Prefix Cache**: Live `pi` sessions preserve full KV, GDN recurrent `ssm_conv_state`/`ssm_state`, PLE conv state, and System+Tools checkpoints across turns:
+  - **Live `pi` Test A (`qwen4-35b-a3b-rocmfpx:off`, `read` tool, greedy MTP)**: Turn 1 prefilled `14,056` tokens (`2,874 ms`, `4,891 tok/s` incl. checkpoint save) and emitted a valid `read` tool call at **`244.6 tok/s`**; Turn 2 hit **`14,013 / 14,156` cached tokens (99.0% cache hit!)** in **`77.3 ms`** and answered **`3.21`** at **`216.2 tok/s`**.
+  - **Live `pi` Test B (`qwen4-35b-a3b-rocmfpx-sampled:low`, `bash` tool, `T=0.6` + `<think>`)**: Turn 1 (`13,865` tokens in `2,131 ms` = `6,506 tok/s` on 1× R9700) streamed `reasoning_content` + `bash` tool call; Turn 2 (`13,910 / 13,938` cached, **`56.8 ms`**) and Turn 3 (`13,993 / 14,021` cached, **`54.9 ms`**) returned the exact line count (`73 lines`).
+- **Launch Helper**: `./start-server.sh` (defaults to `Q4_0_ROCMI4` on **`2× R9700 TP` (`--devices 0,1`)** at full **`1,048,576` (`--ctx native`)** with `--kv-type q8_0 --spec mtp-greedy --draft-len 5`, port `8095`; supports `--q4t`, `--q3t`, `--single`, `--dflash2`, `--f16-kv`).
+
+---
+
+## 6. Full Native 1,048,576 (1M) Context on `2× R9700 TP` (`Q8_0` KV + 128-Split Batched-`T` Split-KV)
+
+`Qwen4-35B-A3B`'s native `context_length` in GGUF metadata is **`1,048,576` (1M tokens)** with `rope.freq_base = 10,000,000.0` and only **10 full-attention layers** (30 layers are constant-size GDN recurrent states). Implemented:
+- **Per-32-element `Q8_0` KV Cache (`--kv-type q8_0`, auto-enabled at `ctx >= 262144`)**: `1.88×` smaller KV VRAM (`5.31 GiB` per GPU for 10 trunk layers at full 1M context + `1.06 GiB` Rank 0 MTP KV), exact FP64-phase RoPE up to 1M positions, zero-memset startup/reset, and on-the-fly `Q8_0 → FP16` LDS unpack inside our native RDNA4 FP16-WMMA FlashAttention-2 prefill kernel.
+- **128-Split Batched-`T` Split-KV Decode & Spec-Verify Attention (`F16` & `Q8_0`)**: `NS=128` (`2` blocks/CU = `16` waves/CU on `2× TP`), `PT=16` cooperative KV tiles, tile-level block-wise softmax (`1` `O`-rescale per 16 keys), exact FP32 `Q × Q8_0 K` (zero `Q` quantization loss), and `TB=6` batched MTP `K=5` verification reading KV once across all 6 tokens (`TEST 7`: `F16 rel_L2=2.39e-04`, `Q8_0 rel_L2=5.85e-03`; WikiText-2 PPL parity `6.4182 ± 0.1883` vs `6.3951 ± 0.1873` F16).
+
+### 6A. Full `1,048,576` Native Context VRAM Footprint (`2× R9700 TP`, `--batch 4096`, `MTP=ON`, `KV=Q8_0`)
+
+| Quant | Context Loaded | `GPU[0]` VRAM *(incl. MTP)* | `GPU[1]` VRAM | Fits with Background `10.9 GiB` on `GPU[1]`? |
+|---|---:|---:|---:|---|
+| **`Q4_0_ROCMI4`** *(built-in MTP)* | **`1,048,576 / 1,048,576` (1M)** | **`19.01 GiB`** | **`16.77 GiB`** | **YES (`+4.2 GiB` headroom)** |
+| **`Q4_T_ROCMFPX-ldlq-had256`** *(ext. `-md` MTP)* | **`1,048,576 / 1,048,576` (1M)** | **`19.30 GiB`** | **`17.06 GiB`** | **YES (`+3.9 GiB` headroom)** |
+
+### 6B. `2× R9700 TP` Long-Context Prefill, Plain Decode, Spec Decode & Needle-In-A-Haystack (`ctx=1,048,576`, `KV=Q8_0`, `Q4_0_ROCMI4`)
+
+| Context / Workload | Prefill Speed *(TTFT)* | Plain Decode (`TG128`) | Spec Decode (`MTP K=5` / `DFlash2`) | Exact Retrieval / Parity |
+|---|---:|---:|---:|---|
+| **PP2048 / TG128** *(3-rep median)* | **`10,384.7 tok/s`** *(197.2 ms)* | **`134.76 tok/s`** | — | Exact |
+| **PP8192 / TG128** *(3-rep median)* | **`10,142.0 tok/s`** *(807.7 ms)* | **`131.59 tok/s`** | — | Exact |
+| **PP32768 / TG128** *(3-rep median)* | **`7,886.4 tok/s`** *(4.16 s)* | **`119.09 tok/s`** | — | Exact |
+| **PP65536 / TG128** *(3-rep median)* | **`6,111.4 tok/s`** *(10.72 s)* | **`105.54 tok/s`** | — | Exact |
+| **PP131072 / TG128** *(3-rep median)* | **`4,176.1 tok/s`** *(31.39 s)* | **`87.31 tok/s`** *(±0.00)* | — | Exact |
+| **PP262144 / TG128** *(1 rep)* | **`2,541.3 tok/s`** *(103.15 s)* | **`58.73 tok/s`** | — | Exact |
+| **NIAH 41,338 tok** *(depth 25%)* | **`7,016.4 tok/s`** *(5.89 s)* | — | `129.1 tok/s` *(pre-`PT=16`)* | **PASS** (`ORION-7419-ZETA-32768`) |
+| **NIAH 82,634 tok** *(depth 50%)* | **`5,340.1 tok/s`** *(15.47 s)* | — | `92.5 tok/s` *(pre-`PT=16`)* | **PASS** (`ORION-7550-ZETA-65536`) |
+| **NIAH 165,285 tok** *(depth 25%)* | **`3,520.2 tok/s`** *(46.95 s)* | — | `45.8 tok/s` *(pre-`PT=16`)* | **PASS** (`ORION-7681-ZETA-131072`) |
+| **NIAH 330,527 tok** *(depth 50%)* | **`2,095.7 tok/s`** *(157.72 s)* | — | `29.4 tok/s` *(pre-`PT=16`)* | **PASS** (`ORION-7812-ZETA-262144`) |
+| **C++ Refactor (`-n 256`, 3-rep med)** | `4,311 tok/s` *(246 tok)* | — | **`302.05`** (`mtp-greedy` 93.3%) / **`327.53`** (`dflash2` peak **331.11**) | Exact |
+| **Live `pi` (`14,056` tok, `read` tool)** | **`8,554 tok/s`** *(1.64 s; Turn 2 `75.3 ms` 99.0% cached)* | — | **`259.8 tok/s`** *(Turn 1)* / `206.0 tok/s` *(Turn 2)* | Exact (`3.21` & `73 lines`) |
+
+---
+
+## 7. Second Vendor Model Verification: OpenBMB `MiniCPM5-15B-A2.5B` (512K Native Context)
+
+Added native `minicpm5_moe` support (separate full-attention `attn_gate.weight` sigmoid output gating, sigmoid + `exp_probs_b.bias` top-16 MoE routing with unbiased normalized `3.66×` scaling, mixed leading-dense + MoE TP sharding, Direct PCIe-P2P AllReduce + 2-GPU HIP Graphs for `hc=1`, GQA-16 `head_dim=128` Split-KV FlashAttention, and MiniCPM5 XML `<function name=...><param name=...>` tool-calling parser).
+
+### 7A. Quality & Parity (`WikiText-2`, 32 chunks / 8,192 scored tokens)
+
+| Quant | Disk Size | BPW | WikiText-2 PPL | ΔPPL vs BF16 | Greedy Parity vs Reference |
+|---|---:|---:|---:|---:|---|
+| **`MiniCPM5-15B-A2.5B-bf16.gguf`** *(GPU[1] + Tier-1 RAM)* | 28.0 GiB | 16.01 | **`10.9371 ± 0.3582`** | baseline | Reference |
+| **`MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX.gguf`** *(ROCmTrellis + imatrix)* | **7.62 GiB** | **4.37** | **`11.2248 ± 0.3711`** | **`+0.2877` (+2.6%)** | **100% token-exact** (1× & 2× TP) |
+| **`MiniCPM5-15B-A2.5B-Q4_0_ROCMI4.gguf`** *(ROCmI4 + imatrix)* | **7.52 GiB** | **4.31** | `13.1827 ± 0.4548` | `+2.2456` (+20.5%) | **100% token-exact** (1× & 2× TP) |
+
+### 7B. Throughput Scaling (`1× R9700` vs `2× R9700 TP`, 3-Rep Medians, Warm Cache)
+
+| Variant & Devices | `PP512` Prefill / Decode | `PP2048` Prefill / Decode | `PP8192` Prefill / Decode | `PP32768` Prefill / Decode | VRAM / GPU |
+|---|---:|---:|---:|---:|---:|
+| **`Q4_T_ROCMFPX` (`2× TP`)** | **6,402.0 / 167.76 tok/s** | **7,554.9 / 162.58 tok/s** | **6,271.4 / 138.97 tok/s** | **3,553.5 / 88.28 tok/s** | 4.4–5.2 GiB |
+| **`Q4_T_ROCMFPX` (`1×`)** | 3,897.3 / 141.56 tok/s | 4,469.5 / 115.66 tok/s | 3,617.5 / 115.84 tok/s | — | 8.3–8.8 GiB |
+| **`Q4_0_ROCMI4` (`2× TP`)** | **6,991.5 / 202.71 tok/s** | **8,029.8 / 190.89 tok/s** | **6,578.3 / 161.33 tok/s** | **3,650.7 / 96.86 tok/s** (`117.58` @ 128 splits) | 4.3–5.1 GiB |
+| **`Q4_0_ROCMI4` (`1×`)** | 4,337.7 / 164.24 tok/s | 4,823.0 / 156.64 tok/s | 3,828.7 / 131.87 tok/s | — | 8.2–8.7 GiB |
+| **`Q4_0_ROCMI4` (`2× TP`, 512K Ctx)** | — | **7,796.4 tok/s** (`ctx=524288`, FP16 KV) | — | — | **11.4 / 11.3 GiB** |
+
+
+

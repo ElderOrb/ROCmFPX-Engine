@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+*.o
+*.a
+*.so
+*.out
+rocmfpx-engine
+rocmfpx-engine.prev
+test-rocmfpx-engine
+
+# Models, quants, logs, and runtime state
+*.gguf
+*.bin
+*.safetensors
+*.log
+*.pid
+evalplus-runs/
+__pycache__/
+*.pyc
+.DS_Store

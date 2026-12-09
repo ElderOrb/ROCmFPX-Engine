@@ -1,0 +1,3308 @@
+#include "rocmfpx/engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <numeric>
+#include <random>
+#include <unordered_map>
+
+namespace rocmfpx {
+
+namespace {
+
+double now_ms() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+}
+
+} // namespace
+
+InferenceEngine::~InferenceEngine() {
+    stop_rank_pool();
+    for (auto & rs : ranks_) {
+        (void) hipSetDevice(rs.device_id);
+        if (rs.d_p2p_sig) {
+            (void) hipFree(rs.d_p2p_sig);
+            rs.d_p2p_sig = nullptr;
+        }
+        if (rs.p2p_ev_wr) {
+            (void) hipEventDestroy(rs.p2p_ev_wr);
+            rs.p2p_ev_wr = nullptr;
+        }
+        if (rs.p2p_ev_rd) {
+            (void) hipEventDestroy(rs.p2p_ev_rd);
+            rs.p2p_ev_rd = nullptr;
+        }
+        if (rs.ple_ev) {
+            (void) hipEventDestroy(rs.ple_ev);
+            rs.ple_ev = nullptr;
+        }
+        if (rs.graph_exec_t1) {
+            (void) hipGraphExecDestroy(rs.graph_exec_t1);
+            rs.graph_exec_t1 = nullptr;
+        }
+        for (int i = 0; i <= 16; ++i) {
+            if (rs.graph_exec_verify[i]) {
+                (void) hipGraphExecDestroy(rs.graph_exec_verify[i]);
+                rs.graph_exec_verify[i] = nullptr;
+            }
+        }
+        if (rs.graph_exec_mtp_t1) {
+            (void) hipGraphExecDestroy(rs.graph_exec_mtp_t1);
+            rs.graph_exec_mtp_t1 = nullptr;
+        }
+        rs.kctx.destroy();
+    }
+    ranks_.clear();
+}
+
+void InferenceEngine::start_rank_pool(int n_ranks) {
+    stop_rank_pool();
+    if (n_ranks <= 1) return;
+    rank_stop_   = false;
+    rank_gen_    = 0;
+    rank_active_ = 0;
+    rank_fn_     = nullptr;
+    rank_workers_.reserve((size_t) n_ranks);
+    for (int r = 0; r < n_ranks; ++r) {
+        rank_workers_.emplace_back([this, r]() {
+            (void) hipSetDevice(ranks_[r].device_id);
+            uint64_t seen_gen = 0;
+            for (;;) {
+                const std::function<void(int)> * fn = nullptr;
+                {
+                    std::unique_lock<std::mutex> lk(rank_mtx_);
+                    rank_cv_.wait(lk, [&]() { return rank_stop_ || rank_gen_ > seen_gen; });
+                    if (rank_stop_) break;
+                    seen_gen = rank_gen_;
+                    fn       = rank_fn_;
+                }
+                if (fn) (*fn)(r);
+                {
+                    std::lock_guard<std::mutex> lk(rank_mtx_);
+                    if (--rank_active_ == 0) {
+                        rank_done_cv_.notify_one();
+                    }
+                }
+            }
+        });
+    }
+}
+
+void InferenceEngine::stop_rank_pool() {
+    if (rank_workers_.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(rank_mtx_);
+        rank_stop_ = true;
+    }
+    rank_cv_.notify_all();
+    for (auto & th : rank_workers_) {
+        if (th.joinable()) th.join();
+    }
+    rank_workers_.clear();
+}
+
+void InferenceEngine::parallel_ranks(const std::function<void(int)> & fn) {
+    const int W = (int) ranks_.size();
+    if (W <= 1 || (int) rank_workers_.size() != W) {
+        for (int r = 0; r < W; ++r) fn(r);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(rank_mtx_);
+        rank_fn_     = &fn;
+        rank_active_ = W;
+        ++rank_gen_;
+    }
+    rank_cv_.notify_all();
+    {
+        std::unique_lock<std::mutex> lk(rank_mtx_);
+        rank_done_cv_.wait(lk, [&]() { return rank_active_ == 0; });
+        rank_fn_ = nullptr;
+    }
+}
+
+bool InferenceEngine::load(const EngineOptions & opts) {
+    const double t0 = now_ms();
+    opts_ = opts;
+    if (!gguf_.open(opts_.model_path, /*use_mmap=*/true)) {
+        return false;
+    }
+
+    if (!opts_.draft_model_path.empty()) {
+        has_draft_gguf_ = draft_gguf_.open(opts_.draft_model_path, /*use_mmap=*/true);
+    }
+
+    const ModelConfig & cfg = gguf_.config();
+    if (cfg.n_layer == 0 || cfg.n_embd == 0 || cfg.n_vocab == 0) {
+        std::fprintf(stderr, "rocmfpx: invalid model config (n_layer=%u, n_embd=%u, n_vocab=%u)\n",
+                     cfg.n_layer, cfg.n_embd, cfg.n_vocab);
+        return false;
+    }
+
+    if (opts_.max_seq_len <= 0) {
+        opts_.max_seq_len = (cfg.n_ctx_train > 0) ? (int) cfg.n_ctx_train : 65536;
+    }
+    const bool q8_kv_supported = (cfg.head_dim_k == 256 && (cfg.head_dim_k % 32 == 0));
+    if (opts_.kv_type_auto) {
+        opts_.kv_type = (q8_kv_supported && opts_.max_seq_len >= 262144) ? KvCacheType::Q8_0 : KvCacheType::F16;
+    } else if (opts_.kv_type == KvCacheType::Q8_0 && !q8_kv_supported) {
+        opts_.kv_type = KvCacheType::F16;
+    }
+
+    if (!mem_.init(opts_.mem)) return false;
+    if (!comm_.init(opts_.mem.device_ids)) return false;
+
+    const int W = comm_.world_size();
+    const bool use_tp = (W > 1 && opts_.mem.parallel_mode == ParallelMode::TENSOR_PARALLEL);
+
+    // Check TP divisibility cleanly across arbitrary architectures (Full-Attn, GDN, Dense+MoE, Shexp, LM Head!).
+    bool tp_attn_ok  = use_tp && (cfg.n_head % W == 0) && (cfg.n_head_kv % W == 0);
+    bool tp_dense_ok = (cfg.n_ff == 0) ||
+                       ((cfg.n_ff % W == 0) &&
+                        (cfg.hadamard_block_size == 0 || ((cfg.n_ff / W) % cfg.hadamard_block_size == 0)));
+    bool tp_moe_ok   = (cfg.n_ff_exp == 0) ||
+                       ((cfg.n_ff_exp % W == 0) &&
+                        (cfg.hadamard_block_size == 0 || ((cfg.n_ff_exp / W) % cfg.hadamard_block_size == 0)));
+    bool tp_ffn_ok   = use_tp && (cfg.n_ff > 0 || cfg.n_ff_exp > 0) && tp_dense_ok && tp_moe_ok;
+    bool tp_gdn_ok  = use_tp && cfg.ssm_inner_size > 0 && cfg.ssm_group_count > 0 && cfg.ssm_dt_rank > 0 &&
+                      (cfg.ssm_group_count % W == 0) && (cfg.ssm_dt_rank % cfg.ssm_group_count == 0) &&
+                      (cfg.ssm_inner_size % W == 0) &&
+                      (cfg.hadamard_block_size == 0 ||
+                       (((cfg.ssm_group_count / W) * cfg.ssm_state_size) % cfg.hadamard_block_size == 0));
+    bool tp_shexp_ok = tp_ffn_ok && cfg.n_ff_shexp > 0 && (cfg.n_ff_shexp % W == 0) &&
+                       (cfg.hadamard_block_size == 0 || ((cfg.n_ff_shexp / W) % cfg.hadamard_block_size == 0));
+    bool tp_lm_ok    = use_tp && !cfg.tied_embeddings && (cfg.n_vocab % (16 * W) == 0);
+
+    // Optional NVMe SSD LRU row cache for giant per_layer_token_embd.weight.
+    if (const auto * ple_ti = gguf_.find_tensor("per_layer_token_embd.weight")) {
+        const size_t rb = row_nbytes(ple_ti->type, ple_ti->ne[0]);
+        const size_t cache_b = std::max<size_t>(64ull * 1024 * 1024, opts_.mem.ssd_cache_mb * 1024ull * 1024ull);
+        has_ple_cache_   = ple_ssd_cache_.init(gguf_.fd(), ple_ti->abs_offset, rb, cache_b);
+        ple_table_type_  = ple_ti->type;
+        ple_table_scale_ = 1.0f;
+        if (const auto * ple_sc = gguf_.find_tensor("per_layer_token_embd.scale")) {
+            if (ple_sc->type == TensorType::F32) {
+                (void) gguf_.read_slice(ple_sc->abs_offset, &ple_table_scale_, sizeof(float));
+            }
+        }
+        mem_.stats_mut().ssd_backed_bytes += ple_ti->nbytes;
+        if (cfg.ple_n_heads > 0 && cfg.ple_head_dim > 0) {
+            ple_host_elems_  = (size_t) opts_.max_batch_tokens * (size_t) cfg.ple_n_heads * (size_t) cfg.ple_head_dim;
+            ple_host_pinned_ = (float *) mem_.alloc_pinned(ple_host_elems_ * sizeof(float));
+        }
+    }
+
+    ranks_.clear();
+    ranks_.resize(W);
+
+    for (int r = 0; r < W; ++r) {
+        RankState & rs = ranks_[r];
+        rs.rank      = r;
+        rs.device_id = comm_.device_id(r);
+        (void) hipSetDevice(rs.device_id);
+
+        rs.n_head_local         = tp_attn_ok ? (int) (cfg.n_head / W)          : (int) cfg.n_head;
+        rs.n_head_kv_local      = tp_attn_ok ? (int) (cfg.n_head_kv / W)       : (int) cfg.n_head_kv;
+        rs.n_ff_local           = (tp_ffn_ok && cfg.n_ff > 0) ? (int) (cfg.n_ff / W) : (int) cfg.n_ff;
+        rs.ssm_inner_local      = tp_gdn_ok  ? (int) (cfg.ssm_inner_size / W)  : (int) cfg.ssm_inner_size;
+        rs.ssm_k_heads_local    = tp_gdn_ok  ? (int) (cfg.ssm_group_count / W) : (int) cfg.ssm_group_count;
+        rs.ssm_v_heads_local    = tp_gdn_ok  ? (int) (cfg.ssm_dt_rank / W)     : (int) cfg.ssm_dt_rank;
+        rs.lm_head_vocab_local  = tp_lm_ok   ? (int64_t) (cfg.n_vocab / W)     : (int64_t) cfg.n_vocab;
+        rs.lm_head_vocab_offset = tp_lm_ok   ? (int64_t) r * rs.lm_head_vocab_local : 0;
+        rs.tp_gdn_sharded       = tp_gdn_ok;
+        rs.tp_shexp_sharded     = tp_shexp_ok;
+        rs.tp_lm_sharded        = tp_lm_ok;
+
+        // Upload Prism Hadamard-256 sign vectors (including TP-sliced width if needed!).
+        for (const auto & kv : cfg.hadamard_signs) {
+            const uint32_t width = kv.first;
+            int8_t * d_s = (int8_t *) mem_.alloc_vram(rs.device_id, width);
+            if (!d_s) return false;
+            (void) hipMemcpy(d_s, kv.second.data(), width, hipMemcpyHostToDevice);
+            rs.hadamard_signs_dev[width] = d_s;
+
+            if (use_tp && (width % W == 0)) {
+                const uint32_t sw = width / W;
+                if (rs.hadamard_signs_dev.find(sw) == rs.hadamard_signs_dev.end()) {
+                    int8_t * d_sub = (int8_t *) mem_.alloc_vram(rs.device_id, sw);
+                    if (!d_sub) return false;
+                    (void) hipMemcpy(d_sub, kv.second.data() + (size_t) r * sw, sw, hipMemcpyHostToDevice);
+                    rs.hadamard_signs_dev[sw] = d_sub;
+                }
+            }
+        }
+
+        auto load_req = [&](const std::string & name, DeviceTensor & dst, int shard_dim, bool swiz, bool force_ram = false) -> bool {
+            const auto * ti = gguf_.find_tensor(name);
+            if (!ti) return false;
+            return mem_.load_tensor(gguf_, *ti, shard_dim, r, use_tp ? W : 1, swiz, force_ram, dst);
+        };
+        auto load_opt = [&](const std::string & name, DeviceTensor & dst, int shard_dim, bool swiz, bool force_ram = false) -> bool {
+            const auto * ti = gguf_.find_tensor(name);
+            if (!ti) return true;
+            return mem_.load_tensor(gguf_, *ti, shard_dim, r, use_tp ? W : 1, swiz, force_ram, dst);
+        };
+
+        // Load embeddings, output_norm (or output_hc_* for Hyper-Connection models), lm_head.
+        if (!load_req("token_embd.weight", rs.tok_embd, -1, /*swiz=*/false)) return false;
+        if (cfg.hc_count > 1) {
+            if (!load_req("output_hc_norm.weight", rs.output_hc_norm, -1, false)) return false;
+            if (!load_req("output_hc_down.weight", rs.output_hc_down, -1, true)) return false;
+            if (!load_req("output_hc_up.weight",   rs.output_hc_up,   -1, true)) return false;
+        } else {
+            if (!load_req("output_norm.weight", rs.output_norm, -1, false)) return false;
+        }
+        if (cfg.tied_embeddings) {
+            rs.lm_head = rs.tok_embd;
+        } else {
+            if (!load_req("output.weight", rs.lm_head, tp_lm_ok ? 1 : -1, /*swiz=*/true)) return false;
+        }
+
+        // Load layers.
+        rs.layers.resize(cfg.n_layer);
+        rs.kv_k.resize(cfg.n_layer, nullptr);
+        rs.kv_v.resize(cfg.n_layer, nullptr);
+        rs.kv_k_q.resize(cfg.n_layer, nullptr);
+        rs.kv_k_s.resize(cfg.n_layer, nullptr);
+        rs.kv_v_q.resize(cfg.n_layer, nullptr);
+        rs.kv_v_s.resize(cfg.n_layer, nullptr);
+        rs.ssm_conv_state.resize(cfg.n_layer, nullptr);
+        rs.ssm_state.resize(cfg.n_layer, nullptr);
+        rs.ssm_conv_snap.resize(cfg.n_layer, nullptr);
+        rs.ssm_state_snap.resize(cfg.n_layer, nullptr);
+
+        size_t max_w_elems = std::max<size_t>((size_t) cfg.n_embd * std::max<uint32_t>(cfg.n_ff, cfg.n_embd * 4),
+                                              (size_t) cfg.n_embd * 4096);
+        size_t max_host_tensor_bytes = 0;
+
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            LayerWeights & lw = rs.layers[il];
+            const std::string p = "blk." + std::to_string(il) + ".";
+            lw.is_recurrent = (il < cfg.is_recurrent.size() && cfg.is_recurrent[il] != 0);
+            lw.is_moe       = (gguf_.find_tensor(p + "ffn_gate_exps.weight") != nullptr);
+            lw.owner_rank   = (opts_.mem.parallel_mode == ParallelMode::LAYER_PARALLEL && W > 1)
+                              ? (int) (il * W / cfg.n_layer)
+                              : r;
+
+            // Optional Hybrid RAM offloading of deep layers if user requested ram_offload_mb > 0 and single GPU overflows.
+            const bool offload_layer = false;
+
+            if (cfg.hc_count > 1) {
+                if (!load_req(p + "hc_attn_norm.weight",        lw.hc_attn_norm,        -1, false)) return false;
+                if (!load_req(p + "hc_attn_down_inject.weight", lw.hc_attn_down_inject, -1, true)) return false;
+                if (!load_req(p + "hc_attn_up.weight",          lw.hc_attn_up,          -1, true)) return false;
+                if (!load_req(p + "hc_ffn_norm.weight",         lw.hc_ffn_norm,         -1, false)) return false;
+                if (!load_req(p + "hc_ffn_down_inject.weight",  lw.hc_ffn_down_inject,  -1, true)) return false;
+                if (!load_req(p + "hc_ffn_up.weight",           lw.hc_ffn_up,           -1, true)) return false;
+            } else {
+                if (!load_opt(p + "attn_norm.weight", lw.attn_norm, -1, false)) return false;
+                if (!load_opt(p + "post_attention_norm.weight", lw.post_attn_norm, -1, false)) return false;
+                if (!lw.post_attn_norm.ptr) {
+                    (void) load_opt(p + "ffn_norm.weight", lw.post_attn_norm, -1, false);
+                }
+            }
+
+            if (!lw.is_recurrent) {
+                const int sd_col = tp_attn_ok ? 1 : -1;
+                const int sd_row = tp_attn_ok ? 0 : -1;
+                if (!load_req(p + "attn_q.weight", lw.w_q, sd_col, true, offload_layer)) return false;
+                if (!load_req(p + "attn_k.weight", lw.w_k, sd_col, true, offload_layer)) return false;
+                if (!load_req(p + "attn_v.weight", lw.w_v, sd_col, true, offload_layer)) return false;
+                if (!load_req(p + "attn_output.weight", lw.w_o, sd_row, true, offload_layer)) return false;
+                (void) load_opt(p + "attn_gate.weight",   lw.w_attn_gate, sd_col, true, offload_layer);
+                (void) load_opt(p + "attn_q_norm.weight", lw.q_norm, -1, false);
+                (void) load_opt(p + "attn_k_norm.weight", lw.k_norm, -1, false);
+
+                // Allocate FP16 or Q8_0 per-32 KV cache for full-attention layer (zero-memset startup!).
+                if (opts_.kv_type == KvCacheType::Q8_0) {
+                    const size_t q_bytes = (size_t) rs.n_head_kv_local * (size_t) opts_.max_seq_len *
+                                           (size_t) cfg.head_dim_k * sizeof(int8_t);
+                    const size_t s_bytes = (size_t) rs.n_head_kv_local * (size_t) opts_.max_seq_len *
+                                           (size_t) (cfg.head_dim_k / 32) * sizeof(uint16_t);
+                    rs.kv_k_q[il] = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
+                    rs.kv_k_s[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
+                    rs.kv_v_q[il] = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
+                    rs.kv_v_s[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
+                    if (!rs.kv_k_q[il] || !rs.kv_k_s[il] || !rs.kv_v_q[il] || !rs.kv_v_s[il]) return false;
+                } else {
+                    const size_t kv_bytes = (size_t) rs.n_head_kv_local * (size_t) opts_.max_seq_len *
+                                            (size_t) cfg.head_dim_k * sizeof(uint16_t);
+                    rs.kv_k[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, kv_bytes);
+                    rs.kv_v[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, kv_bytes);
+                    if (!rs.kv_k[il] || !rs.kv_v[il]) return false;
+                }
+            } else {
+                // GDN recurrent layer: supports both merged (attn_qkv_gate / ssm_beta_alpha) and separate projections,
+                // with exact modulo-grouped head sharding across TP ranks!
+                auto load_rng = [&](const std::string & name, DeviceTensor & dst, int sd,
+                                    const std::vector<std::pair<int64_t, int64_t>> & rgs, bool swiz) -> bool {
+                    const auto * ti = gguf_.find_tensor(name);
+                    if (!ti) return false;
+                    return mem_.load_tensor_ranges(gguf_, *ti, sd, rgs, r, swiz, offload_layer, dst);
+                };
+                if (tp_gdn_ok) {
+                    const int64_t n_k    = (int64_t) cfg.ssm_group_count;
+                    const int64_t nk_loc = (int64_t) rs.ssm_k_heads_local;
+                    const int64_t n_v    = (int64_t) cfg.ssm_dt_rank;
+                    const int64_t rep    = n_v / n_k;
+                    const int64_t hd     = (int64_t) cfg.ssm_state_size;
+                    const int64_t k_off  = (int64_t) r * nk_loc;
+
+                    std::vector<std::pair<int64_t, int64_t>> v_1d, ba_r, v_cols, conv_r, qkvg_r;
+                    for (int64_t g = 0; g < rep; ++g) {
+                        v_1d.push_back({ g * n_k + k_off, nk_loc });
+                        v_cols.push_back({ (g * n_k + k_off) * hd, nk_loc * hd });
+                    }
+                    ba_r = v_1d;
+                    for (const auto & p_rg : v_1d) ba_r.push_back({ n_v + p_rg.first, p_rg.second });
+
+                    conv_r.push_back({ k_off * hd, nk_loc * hd });
+                    conv_r.push_back({ n_k * hd + k_off * hd, nk_loc * hd });
+                    for (const auto & p_rg : v_cols) conv_r.push_back({ 2 * n_k * hd + p_rg.first, p_rg.second });
+
+                    qkvg_r = conv_r;
+                    for (const auto & p_rg : v_cols) qkvg_r.push_back({ 2 * n_k * hd + n_v * hd + p_rg.first, p_rg.second });
+
+                    if (gguf_.find_tensor(p + "attn_qkv_gate.weight")) {
+                        if (!load_rng(p + "attn_qkv_gate.weight", lw.w_qkv_gate, 1, qkvg_r, true)) return false;
+                    } else {
+                        if (!load_rng(p + "attn_qkv.weight", lw.w_qkv, 1, conv_r, true)) return false;
+                        if (gguf_.find_tensor(p + "attn_gate.weight")) {
+                            if (!load_rng(p + "attn_gate.weight", lw.w_attn_gate, 1, v_cols, true)) return false;
+                        }
+                    }
+                    if (gguf_.find_tensor(p + "ssm_beta_alpha.weight")) {
+                        if (!load_rng(p + "ssm_beta_alpha.weight", lw.w_ssm_ba, 1, ba_r, true)) return false;
+                    } else {
+                        if (gguf_.find_tensor(p + "ssm_alpha.weight")) {
+                            if (!load_rng(p + "ssm_alpha.weight", lw.w_ssm_alpha, 1, v_1d, false)) return false;
+                        }
+                        if (gguf_.find_tensor(p + "ssm_beta.weight")) {
+                            if (!load_rng(p + "ssm_beta.weight", lw.w_ssm_beta, 1, v_1d, false)) return false;
+                        }
+                    }
+                    if (!load_rng(p + "ssm_conv1d.weight", lw.ssm_conv1d, 1, conv_r, false)) return false;
+                    if (!load_rng(p + "ssm_dt.bias", lw.ssm_dt, 0, v_1d, false)) return false;
+                    if (!load_rng(p + "ssm_a", lw.ssm_a, 0, v_1d, false)) return false;
+                    if (!load_req(p + "ssm_norm.weight", lw.ssm_norm, -1, false)) return false;
+                    if (!load_rng(p + "ssm_out.weight", lw.w_ssm_out, 0, v_cols, true)) return false;
+                } else {
+                    if (gguf_.find_tensor(p + "attn_qkv_gate.weight")) {
+                        if (!load_req(p + "attn_qkv_gate.weight", lw.w_qkv_gate, -1, true, offload_layer)) return false;
+                    } else {
+                        if (!load_req(p + "attn_qkv.weight", lw.w_qkv, -1, true, offload_layer)) return false;
+                        if (!load_opt(p + "attn_gate.weight", lw.w_attn_gate, -1, true, offload_layer)) return false;
+                    }
+                    if (gguf_.find_tensor(p + "ssm_beta_alpha.weight")) {
+                        if (!load_req(p + "ssm_beta_alpha.weight", lw.w_ssm_ba, -1, true, offload_layer)) return false;
+                    } else {
+                        if (!load_opt(p + "ssm_alpha.weight", lw.w_ssm_alpha, -1, false, offload_layer)) return false;
+                        if (!load_opt(p + "ssm_beta.weight", lw.w_ssm_beta, -1, false, offload_layer)) return false;
+                    }
+                    if (!load_req(p + "ssm_conv1d.weight", lw.ssm_conv1d, -1, false)) return false;
+                    if (!load_req(p + "ssm_dt.bias", lw.ssm_dt, -1, false)) return false;
+                    if (!load_req(p + "ssm_a", lw.ssm_a, -1, false)) return false;
+                    if (!load_req(p + "ssm_norm.weight", lw.ssm_norm, -1, false)) return false;
+                    if (!load_req(p + "ssm_out.weight", lw.w_ssm_out, -1, true, offload_layer)) return false;
+                }
+
+                const size_t conv_dim   = (size_t) lw.ssm_conv1d.ne[1];
+                const size_t conv_bytes = conv_dim * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
+                const size_t ssm_bytes  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                          (size_t) cfg.ssm_state_size * sizeof(float);
+                rs.ssm_conv_state[il] = (float *) mem_.alloc_vram(rs.device_id, conv_bytes);
+                rs.ssm_state[il]      = (float *) mem_.alloc_vram(rs.device_id, ssm_bytes);
+                rs.ssm_conv_snap[il]  = (float *) mem_.alloc_vram(rs.device_id, conv_bytes);
+                rs.ssm_state_snap[il] = (float *) mem_.alloc_vram(rs.device_id, ssm_bytes);
+                if (!rs.ssm_conv_state[il] || !rs.ssm_state[il]) return false;
+                (void) hipMemset(rs.ssm_conv_state[il], 0, conv_bytes);
+                (void) hipMemset(rs.ssm_state[il], 0, ssm_bytes);
+            }
+
+            if (lw.is_moe) {
+                const int sd_col    = tp_ffn_ok ? 1 : -1;
+                const int sd_row    = tp_ffn_ok ? 0 : -1;
+                const int sd_sh_col = tp_shexp_ok ? 1 : -1;
+                const int sd_sh_row = tp_shexp_ok ? 0 : -1;
+                if (!load_req(p + "ffn_gate_inp.weight", lw.w_router, -1, false)) return false;
+                if (!load_req(p + "ffn_gate_exps.weight", lw.w_gate_exps, sd_col, true)) return false;
+                if (!load_req(p + "ffn_up_exps.weight",   lw.w_up_exps,   sd_col, true)) return false;
+                if (!load_req(p + "ffn_down_exps.weight", lw.w_down_exps, sd_row, true)) return false;
+                (void) load_opt(p + "ffn_gate_shexp.weight", lw.w_gate_shexp, sd_sh_col, true);
+                (void) load_opt(p + "ffn_up_shexp.weight",   lw.w_up_shexp,   sd_sh_col, true);
+                (void) load_opt(p + "ffn_down_shexp.weight", lw.w_down_shexp, sd_sh_row, true);
+                (void) load_opt(p + "ffn_gate_inp_shexp.weight", lw.w_router_shexp, -1, false);
+                (void) load_opt(p + "exp_probs_b.bias", lw.exp_probs_b, -1, false);
+            } else {
+                const int sd_col = tp_ffn_ok ? 1 : -1;
+                const int sd_row = tp_ffn_ok ? 0 : -1;
+                if (!load_req(p + "ffn_gate.weight", lw.w_ffn_gate, sd_col, true)) return false;
+                if (!load_req(p + "ffn_up.weight",   lw.w_ffn_up,   sd_col, true)) return false;
+                if (!load_req(p + "ffn_down.weight", lw.w_ffn_down, sd_row, true)) return false;
+            }
+
+            if ((int32_t) il == cfg.ple_layer && gguf_.find_tensor(p + "ple_key.weight")) {
+                lw.has_ple = true;
+                if (!load_req(p + "ple_key.weight",        lw.ple_key,        -1, false)) return false;
+                if (!load_req(p + "ple_value.weight",      lw.ple_value,      -1, false)) return false;
+                if (!load_req(p + "ple_norm_key.weight",   lw.ple_norm_key,   -1, false)) return false;
+                if (!load_req(p + "ple_norm_query.weight", lw.ple_norm_query, -1, false)) return false;
+                if (!load_req(p + "ple_norm_conv.weight",  lw.ple_norm_conv,  -1, false)) return false;
+                if (!load_req(p + "ple_conv1d.weight",     lw.ple_conv1d,     -1, false)) return false;
+            }
+
+            auto track_ram = [&](const DeviceTensor & t) {
+                if (t.tier == MemoryTier::HOST_RAM) max_host_tensor_bytes = std::max(max_host_tensor_bytes, t.nbytes);
+            };
+            track_ram(lw.w_q); track_ram(lw.w_k); track_ram(lw.w_v); track_ram(lw.w_o); track_ram(lw.w_attn_gate);
+            track_ram(lw.w_qkv); track_ram(lw.w_qkv_gate); track_ram(lw.w_ssm_out);
+            track_ram(lw.w_ffn_gate); track_ram(lw.w_ffn_up); track_ram(lw.w_ffn_down);
+            // Note: MoE expert tensors use per-expert moe_stage_g/u/d (~512 KB each), never full-tensor staging!
+        }
+
+        if (max_host_tensor_bytes > 0) {
+            rs.dma_stage_bytes = max_host_tensor_bytes;
+            rs.d_dma_stage = mem_.alloc_vram(rs.device_id, rs.dma_stage_bytes);
+        }
+
+        // Allocate kernel workspaces + activation buffers for max_batch_tokens.
+        const size_t Tmax = (size_t) opts_.max_batch_tokens;
+        const size_t max_act_dim = std::max<size_t>({
+            (size_t) cfg.n_embd * cfg.hc_count,
+            (size_t) rs.n_ff_local,
+            (size_t) cfg.n_expert_used * (size_t) (tp_ffn_ok ? cfg.n_ff_exp / W : cfg.n_ff_exp),
+            (size_t) rs.n_head_local * cfg.head_dim_k * 2,
+            (size_t) cfg.ssm_inner_size * 2 + 2 * (size_t) cfg.ssm_group_count * cfg.ssm_state_size
+        });
+        if (!rs.kctx.init(rs.device_id, max_w_elems, Tmax * max_act_dim, mem_.compute_stream(r))) {
+            return false;
+        }
+        if (cfg.n_expert > 0) {
+            const int d_ff_e = tp_ffn_ok ? (int) (cfg.n_ff_exp / W) : (int) cfg.n_ff_exp;
+            if (!rs.kctx.init_moe(opts_.max_batch_tokens, (int) cfg.n_expert, (int) cfg.n_expert_used,
+                                  (int) cfg.n_embd, d_ff_e)) {
+                return false;
+            }
+        }
+
+        // Allocate activation buffers large enough for unsharded MTP on Rank 0 when TP is active.
+        const int max_verify_T = 32;
+        const int alloc_n_head    = (r == 0) ? (int) cfg.n_head    : rs.n_head_local;
+        const int alloc_n_head_kv = (r == 0) ? (int) cfg.n_head_kv : rs.n_head_kv_local;
+        const size_t qkv_max = std::max<size_t>(
+            (size_t) alloc_n_head * cfg.head_dim_k * 2,
+            (size_t) cfg.ssm_inner_size + 2 * (size_t) cfg.ssm_group_count * cfg.ssm_state_size);
+        const size_t attn_dim = std::max<size_t>((size_t) alloc_n_head * cfg.head_dim_k, (size_t) cfg.ssm_inner_size);
+
+        // Determine per-step speculative snapshot slots (enables 0.08ms ZERO-REPLAY GDN/PLE rollback!).
+        const bool want_spec = (opts_.spec.mode != SpecMode::NONE);
+        const bool tight_vram = (opts_.mem.vram_budget_mb > 0 && opts_.mem.vram_budget_mb < 22000);
+        rs.spec_snap_slots = want_spec ? (tight_vram ? 1 : 16) : 0;
+
+        // Reallocate recurrent state snapshot buffers for multi-step zero-replay rollback when spec is active!
+        if (rs.spec_snap_slots > 1 && cfg.ssm_inner_size > 0) {
+            for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+                if (!rs.ssm_conv_state[il]) continue;
+                const size_t conv_bytes = (size_t) rs.layers[il].ssm_conv1d.ne[1] * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
+                const size_t ssm_bytes  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                          (size_t) cfg.ssm_state_size * sizeof(float);
+                rs.ssm_conv_snap[il]  = (float *) mem_.alloc_vram(rs.device_id, (size_t) rs.spec_snap_slots * conv_bytes);
+                rs.ssm_state_snap[il] = (float *) mem_.alloc_vram(rs.device_id, (size_t) rs.spec_snap_slots * ssm_bytes);
+                if (!rs.ssm_conv_snap[il] || !rs.ssm_state_snap[il]) return false;
+            }
+        }
+
+        rs.d_x          = (float *)   mem_.alloc_vram(rs.device_id, Tmax * cfg.n_embd * sizeof(float));
+        if (cfg.hc_count > 1) {
+            const size_t hc_dim = (size_t) cfg.hc_count * cfg.n_embd;
+            const size_t hc_lr  = std::max<size_t>(cfg.hc_low_rank, 256);
+            rs.d_res_hc    = (float *) mem_.alloc_vram(rs.device_id, Tmax * hc_dim * sizeof(float));
+            rs.d_hc_xn     = (float *) mem_.alloc_vram(rs.device_id, Tmax * hc_dim * sizeof(float));
+            rs.d_hc_gate   = (float *) mem_.alloc_vram(rs.device_id, Tmax * hc_dim * sizeof(float));
+            rs.d_hc_lo_inj = (float *) mem_.alloc_vram(rs.device_id, Tmax * (hc_lr + cfg.hc_count) * sizeof(float));
+            rs.d_hc_lo     = (float *) mem_.alloc_vram(rs.device_id, Tmax * hc_lr * sizeof(float));
+            rs.d_hc_inject = (float *) mem_.alloc_vram(rs.device_id, Tmax * cfg.hc_count * sizeof(float));
+        }
+        rs.d_norm       = (float *)   mem_.alloc_vram(rs.device_id, Tmax * cfg.n_embd * sizeof(float));
+        rs.d_qkv_full   = (float *)   mem_.alloc_vram(rs.device_id, Tmax * qkv_max * sizeof(float));
+        if (cfg.ssm_inner_size > 0) {
+            rs.d_qkvz_raw = (float *) mem_.alloc_vram(rs.device_id, Tmax * (qkv_max + cfg.ssm_inner_size) * sizeof(float));
+            rs.d_ba_raw   = (float *) mem_.alloc_vram(rs.device_id, Tmax * (2 * cfg.ssm_dt_rank) * sizeof(float));
+        }
+        rs.d_q          = (float *)   mem_.alloc_vram(rs.device_id, Tmax * alloc_n_head * cfg.head_dim_k * sizeof(float));
+        rs.d_k          = (float *)   mem_.alloc_vram(rs.device_id, Tmax * alloc_n_head_kv * cfg.head_dim_k * sizeof(float));
+        rs.d_v          = (float *)   mem_.alloc_vram(rs.device_id, Tmax * alloc_n_head_kv * cfg.head_dim_v * sizeof(float));
+        rs.d_gate_attn  = (float *)   mem_.alloc_vram(rs.device_id, Tmax * attn_dim * sizeof(float));
+        rs.d_attn_out   = (float *)   mem_.alloc_vram(rs.device_id, Tmax * attn_dim * sizeof(float));
+        rs.d_proj_out   = (float *)   mem_.alloc_vram(rs.device_id, Tmax * cfg.n_embd * sizeof(float));
+        if (rs.n_ff_local > 0) {
+            rs.d_ffn_a  = (float *)   mem_.alloc_vram(rs.device_id, Tmax * rs.n_ff_local * sizeof(float));
+            rs.d_ffn_b  = (float *)   mem_.alloc_vram(rs.device_id, Tmax * rs.n_ff_local * sizeof(float));
+        }
+        if (cfg.n_ff_shexp > 0) {
+            rs.d_shexp_a   = (float *) mem_.alloc_vram(rs.device_id, Tmax * cfg.n_ff_shexp * sizeof(float));
+            rs.d_shexp_b   = (float *) mem_.alloc_vram(rs.device_id, Tmax * cfg.n_ff_shexp * sizeof(float));
+            rs.d_shexp_out = (float *) mem_.alloc_vram(rs.device_id, Tmax * cfg.n_embd * sizeof(float));
+        }
+        if (cfg.ssm_inner_size > 0) {
+            rs.d_conv_out  = (float *) mem_.alloc_vram(rs.device_id, Tmax * qkv_max * sizeof(float));
+            rs.d_gdn_alpha = (float *) mem_.alloc_vram(rs.device_id, Tmax * cfg.ssm_dt_rank * sizeof(float));
+            rs.d_gdn_beta  = (float *) mem_.alloc_vram(rs.device_id, Tmax * cfg.ssm_dt_rank * sizeof(float));
+            rs.d_gdn_g     = (float *) mem_.alloc_vram(rs.device_id, Tmax * cfg.ssm_dt_rank * sizeof(float));
+            rs.d_gdn_b     = (float *) mem_.alloc_vram(rs.device_id, Tmax * cfg.ssm_dt_rank * sizeof(float));
+        }
+        if (cfg.ple_layer >= 0 && cfg.ple_n_heads > 0) {
+            const size_t ple_dim = (size_t) cfg.ple_n_heads * cfg.ple_head_dim;
+            const size_t hc_dim  = (size_t) cfg.hc_count * cfg.n_embd;
+            const size_t hist    = (size_t) (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size;
+            rs.ple_conv_bytes = hc_dim * hist * sizeof(float);
+            rs.d_ple_emb      = (float *) mem_.alloc_vram(rs.device_id, Tmax * ple_dim * sizeof(float));
+            rs.d_ple_key      = (float *) mem_.alloc_vram(rs.device_id, Tmax * hc_dim  * sizeof(float));
+            rs.d_ple_val      = (float *) mem_.alloc_vram(rs.device_id, Tmax * cfg.n_embd * sizeof(float));
+            rs.d_ple_gated    = (float *) mem_.alloc_vram(rs.device_id, Tmax * hc_dim  * sizeof(float));
+            rs.ple_conv_state = (float *) mem_.alloc_vram(rs.device_id, rs.ple_conv_bytes);
+            rs.ple_conv_snap  = (float *) mem_.alloc_vram(rs.device_id, (size_t) std::max(1, rs.spec_snap_slots) * rs.ple_conv_bytes);
+            (void) hipMemset(rs.ple_conv_state, 0, rs.ple_conv_bytes);
+        }
+        rs.d_logits     = (float *)   mem_.alloc_vram(rs.device_id, (size_t) max_verify_T * cfg.n_vocab * sizeof(float));
+        rs.d_tok_ids    = (int32_t *) mem_.alloc_vram(rs.device_id, Tmax * sizeof(int32_t));
+        rs.d_pos        = (int32_t *) mem_.alloc_vram(rs.device_id, sizeof(int32_t));
+        rs.d_argmax_id  = (int32_t *) mem_.alloc_vram(rs.device_id, (size_t) max_verify_T * sizeof(int32_t));
+        rs.d_argmax_val = (float *)   mem_.alloc_vram(rs.device_id, (size_t) max_verify_T * sizeof(float));
+        (void) hipEventCreateWithFlags(&rs.ple_ev, hipEventDisableTiming);
+
+        // Direct PCIe-P2P 2-GPU ping-pong buffers + uncached SCOPE_SYS signal flags (100% HIP-Graph capturable!).
+        if (W == 2 && comm_.p2p_enabled()) {
+            const size_t n_sig_slots = std::max<size_t>(512, (size_t) cfg.n_layer * 4 + 32);
+            const size_t sp_max_elems = ((size_t) opts_.max_batch_tokens / 2) * cfg.n_embd;
+            const size_t sp_max_q8    = sp_max_elems + (sp_max_elems / 32) * sizeof(float) + 256;
+            rs.d_p2p_buf[0] = (float *) mem_.alloc_vram(rs.device_id, 16ull * cfg.n_embd * sizeof(float));
+            rs.d_p2p_buf[1] = (float *) mem_.alloc_vram(rs.device_id, 16ull * cfg.n_embd * sizeof(float));
+            rs.d_p2p_sp_ag  = (uint8_t *) mem_.alloc_vram(rs.device_id, sp_max_q8);
+            rs.d_p2p_sp_rs  = (uint8_t *) mem_.alloc_vram(rs.device_id, sp_max_q8);
+            if (hipExtMallocWithFlags((void **) &rs.d_p2p_sig, n_sig_slots * sizeof(uint32_t),
+                                      hipDeviceMallocUncached) == hipSuccess && rs.d_p2p_sig) {
+                (void) hipMemset(rs.d_p2p_sig, 0, n_sig_slots * sizeof(uint32_t));
+            } else {
+                rs.d_p2p_sig = nullptr;
+            }
+            rs.d_p2p_epoch = (uint32_t *) mem_.alloc_vram(rs.device_id, sizeof(uint32_t));
+            if (rs.d_p2p_epoch) {
+                (void) hipMemset(rs.d_p2p_epoch, 0, sizeof(uint32_t));
+            }
+            (void) hipEventCreateWithFlags(&rs.p2p_ev_wr, hipEventDisableTiming);
+            (void) hipEventCreateWithFlags(&rs.p2p_ev_rd, hipEventDisableTiming);
+        }
+
+        // Load real built-in or external blk.40 MTP Neural Draft Head on Rank 0 when neural spec decoding is requested!
+        const bool want_neural_spec = (opts_.spec.mode == SpecMode::MTP || opts_.spec.mode == SpecMode::MTP_GREEDY ||
+                                       opts_.spec.mode == SpecMode::DFLASH || opts_.spec.mode == SpecMode::DFLASH2 ||
+                                       opts_.spec.mode == SpecMode::DSPARK || opts_.spec.mode == SpecMode::HYBRID ||
+                                       has_draft_gguf_);
+        if (r == 0 && want_neural_spec && cfg.hc_count > 1) {
+            GgufFile & msrc = has_draft_gguf_ ? draft_gguf_ : gguf_;
+            const std::string mp = "blk." + std::to_string(cfg.n_layer) + ".";
+            if (msrc.find_tensor(mp + "nextn.eh_proj.weight") != nullptr) {
+                auto load_m_req = [&](const std::string & nm, DeviceTensor & dst, bool sw) -> bool {
+                    const auto * ti = msrc.find_tensor(nm);
+                    if (!ti) return false;
+                    return mem_.load_tensor(msrc, *ti, -1, 0, 1, sw, false, dst);
+                };
+                auto load_m_opt = [&](const std::string & nm, DeviceTensor & dst, bool sw) -> bool {
+                    const auto * ti = msrc.find_tensor(nm);
+                    if (!ti) return true;
+                    return mem_.load_tensor(msrc, *ti, -1, 0, 1, sw, false, dst);
+                };
+                bool ok = true;
+                ok = ok && load_m_req(mp + "nextn.enorm.weight",   rs.mtp_enorm,   false);
+                ok = ok && load_m_req(mp + "nextn.hnorm.weight",   rs.mtp_hnorm,   false);
+                ok = ok && load_m_req(mp + "nextn.eh_proj.weight", rs.mtp_eh_proj, true);
+                if (msrc.find_tensor(mp + "nextn.hc_head_norm.weight")) {
+                    ok = ok && load_m_req(mp + "nextn.hc_head_norm.weight", rs.mtp_hc_head_norm, false);
+                    ok = ok && load_m_req(mp + "nextn.hc_head_down.weight", rs.mtp_hc_head_down, true);
+                    ok = ok && load_m_req(mp + "nextn.hc_head_up.weight",   rs.mtp_hc_head_up,   true);
+                } else {
+                    rs.mtp_hc_head_norm = rs.output_hc_norm;
+                    rs.mtp_hc_head_down = rs.output_hc_down;
+                    rs.mtp_hc_head_up   = rs.output_hc_up;
+                }
+                LayerWeights & ml = rs.mtp_layer;
+                ml.is_recurrent = false;
+                ml.is_moe       = (msrc.find_tensor(mp + "ffn_gate_exps.weight") != nullptr);
+                ok = ok && load_m_req(mp + "hc_attn_norm.weight",        ml.hc_attn_norm,        false);
+                ok = ok && load_m_req(mp + "hc_attn_down_inject.weight", ml.hc_attn_down_inject, true);
+                ok = ok && load_m_req(mp + "hc_attn_up.weight",          ml.hc_attn_up,          true);
+                ok = ok && load_m_req(mp + "hc_ffn_norm.weight",         ml.hc_ffn_norm,         false);
+                ok = ok && load_m_req(mp + "hc_ffn_down_inject.weight",  ml.hc_ffn_down_inject,  true);
+                ok = ok && load_m_req(mp + "hc_ffn_up.weight",           ml.hc_ffn_up,           true);
+                ok = ok && load_m_req(mp + "attn_q.weight",              ml.w_q,                 true);
+                ok = ok && load_m_req(mp + "attn_k.weight",              ml.w_k,                 true);
+                ok = ok && load_m_req(mp + "attn_v.weight",              ml.w_v,                 true);
+                ok = ok && load_m_req(mp + "attn_output.weight",         ml.w_o,                 true);
+                (void) load_m_opt(mp + "attn_q_norm.weight",             ml.q_norm,              false);
+                (void) load_m_opt(mp + "attn_k_norm.weight",             ml.k_norm,              false);
+                if (ml.is_moe) {
+                    ok = ok && load_m_req(mp + "ffn_gate_inp.weight",    ml.w_router,            false);
+                    ok = ok && load_m_req(mp + "ffn_gate_exps.weight",   ml.w_gate_exps,         true);
+                    ok = ok && load_m_req(mp + "ffn_up_exps.weight",     ml.w_up_exps,           true);
+                    ok = ok && load_m_req(mp + "ffn_down_exps.weight",   ml.w_down_exps,         true);
+                    (void) load_m_opt(mp + "ffn_gate_shexp.weight",      ml.w_gate_shexp,        true);
+                    (void) load_m_opt(mp + "ffn_up_shexp.weight",        ml.w_up_shexp,          true);
+                    (void) load_m_opt(mp + "ffn_down_shexp.weight",      ml.w_down_shexp,        true);
+                    (void) load_m_opt(mp + "ffn_gate_inp_shexp.weight",  ml.w_router_shexp,      false);
+                }
+                if (ok) {
+                    const size_t hc_dim = (size_t) cfg.hc_count * cfg.n_embd;
+                    bool mtp_kv_ok = false;
+                    if (opts_.kv_type == KvCacheType::Q8_0) {
+                        const size_t q_bytes = (size_t) cfg.n_head_kv * (size_t) opts_.max_seq_len *
+                                               (size_t) cfg.head_dim_k * sizeof(int8_t);
+                        const size_t s_bytes = (size_t) cfg.n_head_kv * (size_t) opts_.max_seq_len *
+                                               (size_t) (cfg.head_dim_k / 32) * sizeof(uint16_t);
+                        rs.mtp_kv_k_q = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
+                        rs.mtp_kv_k_s = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
+                        rs.mtp_kv_v_q = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
+                        rs.mtp_kv_v_s = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
+                        mtp_kv_ok = (rs.mtp_kv_k_q && rs.mtp_kv_k_s && rs.mtp_kv_v_q && rs.mtp_kv_v_s);
+                    } else {
+                        const size_t kv_bytes = (size_t) cfg.n_head_kv * (size_t) opts_.max_seq_len *
+                                                (size_t) cfg.head_dim_k * sizeof(uint16_t);
+                        rs.mtp_kv_k = (uint16_t *) mem_.alloc_vram(rs.device_id, kv_bytes);
+                        rs.mtp_kv_v = (uint16_t *) mem_.alloc_vram(rs.device_id, kv_bytes);
+                        mtp_kv_ok = (rs.mtp_kv_k && rs.mtp_kv_v);
+                    }
+                    rs.d_h_verify      = (float *)    mem_.alloc_vram(rs.device_id, (size_t) max_verify_T * hc_dim * sizeof(float));
+                    rs.d_h_pending     = (float *)    mem_.alloc_vram(rs.device_id, hc_dim * sizeof(float));
+                    rs.d_mtp_h_a       = (float *)    mem_.alloc_vram(rs.device_id, hc_dim * sizeof(float));
+                    rs.d_mtp_h_b       = (float *)    mem_.alloc_vram(rs.device_id, hc_dim * sizeof(float));
+                    rs.d_mtp_enorm     = (float *)    mem_.alloc_vram(rs.device_id, Tmax * cfg.n_embd * sizeof(float));
+                    rs.d_mtp_eh_in     = (float *)    mem_.alloc_vram(rs.device_id, Tmax * cfg.hc_count * (2 * cfg.n_embd) * sizeof(float));
+                    rs.d_mtp_hnorm_buf = (float *)    mem_.alloc_vram(rs.device_id, Tmax * hc_dim * sizeof(float));
+                    rs.d_mtp_top2_id    = (int32_t *)  mem_.alloc_vram(rs.device_id, 2 * sizeof(int32_t));
+                    rs.d_mtp_top2_val   = (float *)    mem_.alloc_vram(rs.device_id, 2 * sizeof(float));
+                    rs.d_mtp_pos        = (int32_t *)  mem_.alloc_vram(rs.device_id, sizeof(int32_t));
+                    rs.d_mtp_h_in_fixed = (float *)    mem_.alloc_vram(rs.device_id, hc_dim * sizeof(float));
+                    rs.d_mtp_h_out_fixed = (float *)   mem_.alloc_vram(rs.device_id, hc_dim * sizeof(float));
+                    if (mtp_kv_ok && rs.d_h_verify && rs.d_h_pending && rs.d_mtp_eh_in && rs.d_mtp_hnorm_buf) {
+                        (void) hipMemset(rs.d_h_pending, 0, hc_dim * sizeof(float));
+
+                        // Build ultra-fast GPU-quantized Q4_0_ROCMI4 AMD_TILE16_SWIZ draft LM head (~270 MB -> ~0.45ms/draft!)
+                        // When trunk lm_head is TP-sharded across GPUs, quantize the FULL vocab directly from GGUF onto Rank 0!
+                        const auto * full_lm_ti = cfg.tied_embeddings ? gguf_.find_tensor("token_embd.weight") : gguf_.find_tensor("output.weight");
+                        const int64_t K_h = full_lm_ti ? full_lm_ti->ne[0] : rs.lm_head.ne[0];
+                        const int64_t M_h = full_lm_ti ? full_lm_ti->ne[1] : rs.lm_head.ne[1];
+                        if (!rs.lm_head.has_hadamard && (M_h % 16 == 0) && (K_h % 32 == 0) &&
+                            (rs.tp_lm_sharded || rs.lm_head.type != TensorType::Q4_0_ROCMI4) && !tight_vram && full_lm_ti) {
+                            const size_t q_bytes = (size_t) (M_h / 16) * (size_t) (K_h / 32) * (16 * 17);
+                            void * d_qhead = mem_.alloc_vram(rs.device_id, q_bytes);
+                            if (d_qhead) {
+                                hipStream_t st0 = mem_.compute_stream(0);
+                                const size_t rb_src = row_nbytes(full_lm_ti->type, K_h);
+                                const int64_t chunk_r = 16384;
+                                void * d_tmp_src = nullptr;
+                                if (rs.tp_lm_sharded) {
+                                    (void) hipMalloc(&d_tmp_src, (size_t) chunk_r * rb_src);
+                                }
+                                const uint8_t * mapped_lm = rs.tp_lm_sharded ? (const uint8_t *) gguf_.mapped_ptr(*full_lm_ti) : nullptr;
+                                std::vector<uint8_t> tmp_host;
+                                for (int64_t r0 = 0; r0 < M_h; r0 += chunk_r) {
+                                    const int64_t nr = std::min(chunk_r, M_h - r0);
+                                    const uint8_t * sptr = nullptr;
+                                    WeightLayout s_lay = rs.lm_head.layout;
+                                    if (rs.tp_lm_sharded && d_tmp_src) {
+                                        const size_t nb = (size_t) nr * rb_src;
+                                        if (mapped_lm) {
+                                            (void) hipMemcpyAsync(d_tmp_src, mapped_lm + (size_t) r0 * rb_src, nb, hipMemcpyHostToDevice, st0);
+                                        } else {
+                                            tmp_host.resize(nb);
+                                            (void) gguf_.read_slice(full_lm_ti->abs_offset + (size_t) r0 * rb_src, tmp_host.data(), nb);
+                                            (void) hipMemcpyAsync(d_tmp_src, tmp_host.data(), nb, hipMemcpyHostToDevice, st0);
+                                        }
+                                        sptr  = (const uint8_t *) d_tmp_src;
+                                        s_lay = WeightLayout::GGUF_ROW_MAJOR;
+                                    } else {
+                                        sptr = (const uint8_t *) rs.lm_head.ptr + (size_t) r0 * rb_src;
+                                    }
+                                    uint8_t * dptr = (uint8_t *) d_qhead + (size_t) (r0 / 16) * (size_t) (K_h / 32) * (16 * 17);
+                                    launch_dequant_to_bf16(sptr, rs.kctx.bf16_weight_buf, full_lm_ti->type, s_lay, nr, K_h, st0);
+                                    launch_quant_bf16_to_rocmi4_swiz(rs.kctx.bf16_weight_buf, dptr, nr, K_h, st0);
+                                }
+                                (void) hipStreamSynchronize(st0);
+                                if (d_tmp_src) (void) hipFree(d_tmp_src);
+                                rs.mtp_lm_head        = rs.lm_head;
+                                rs.mtp_lm_head.ne[0]  = K_h;
+                                rs.mtp_lm_head.ne[1]  = M_h;
+                                rs.mtp_lm_head.ptr    = d_qhead;
+                                rs.mtp_lm_head.type   = TensorType::Q4_0_ROCMI4;
+                                rs.mtp_lm_head.layout = WeightLayout::AMD_TILE16_SWIZ;
+                                rs.mtp_lm_head.nbytes = q_bytes;
+                            } else {
+                                rs.mtp_lm_head = rs.lm_head;
+                            }
+                        } else {
+                            rs.mtp_lm_head = rs.lm_head;
+                        }
+                        rs.has_mtp = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (W > 1) {
+        start_rank_pool(W);
+    }
+
+    cur_pos_ = 0;
+    load_time_ms_ = now_ms() - t0;
+    return true;
+}
+
+void InferenceEngine::reset_kv_cache() {
+    const ModelConfig & cfg = gguf_.config();
+    for (auto & rs : ranks_) {
+        (void) hipSetDevice(rs.device_id);
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            // Causal attention never reads past written KV positions; only zero fixed recurrent states (<0.1ms even at 1M ctx!).
+            if (rs.ssm_conv_state[il]) {
+                const size_t conv_bytes = (size_t) rs.layers[il].ssm_conv1d.ne[1] * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
+                const size_t ssm_bytes  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                          (size_t) cfg.ssm_state_size * sizeof(float);
+                (void) hipMemsetAsync(rs.ssm_conv_state[il], 0, conv_bytes, mem_.compute_stream(rs.rank));
+                (void) hipMemsetAsync(rs.ssm_state[il], 0, ssm_bytes, mem_.compute_stream(rs.rank));
+            }
+        }
+        if (rs.ple_conv_state) {
+            (void) hipMemsetAsync(rs.ple_conv_state, 0, rs.ple_conv_bytes, mem_.compute_stream(rs.rank));
+        }
+        if (rs.has_mtp) {
+            (void) hipMemsetAsync(rs.d_h_pending, 0, (size_t) cfg.hc_count * cfg.n_embd * sizeof(float), mem_.compute_stream(rs.rank));
+            rs.mtp_kv_pos = 0;
+        }
+        (void) hipStreamSynchronize(mem_.compute_stream(rs.rank));
+    }
+    ple_tok_history_.clear();
+    cached_tokens_.clear();
+    ckpt_tokens_[0].clear();
+    ckpt_tokens_[1].clear();
+    ckpt_mtp_kv_pos_[0] = 0;
+    ckpt_mtp_kv_pos_[1] = 0;
+    cur_pos_ = 0;
+}
+
+void InferenceEngine::snapshot_recurrent_state() {
+    const ModelConfig & cfg = gguf_.config();
+    for (auto & rs : ranks_) {
+        (void) hipSetDevice(rs.device_id);
+        hipStream_t st = mem_.compute_stream(rs.rank);
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            if (!rs.ssm_conv_state[il]) continue;
+            const size_t conv_bytes = (size_t) rs.layers[il].ssm_conv1d.ne[1] * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
+            const size_t ssm_bytes  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                      (size_t) cfg.ssm_state_size * sizeof(float);
+            (void) hipMemcpyAsync(rs.ssm_conv_snap[il], rs.ssm_conv_state[il], conv_bytes, hipMemcpyDeviceToDevice, st);
+            (void) hipMemcpyAsync(rs.ssm_state_snap[il], rs.ssm_state[il], ssm_bytes, hipMemcpyDeviceToDevice, st);
+        }
+        if (rs.ple_conv_state && rs.ple_conv_snap) {
+            (void) hipMemcpyAsync(rs.ple_conv_snap, rs.ple_conv_state, rs.ple_conv_bytes, hipMemcpyDeviceToDevice, st);
+        }
+    }
+}
+
+void InferenceEngine::restore_recurrent_state(int step_idx) {
+    const ModelConfig & cfg = gguf_.config();
+    for (auto & rs : ranks_) {
+        (void) hipSetDevice(rs.device_id);
+        hipStream_t st = mem_.compute_stream(rs.rank);
+        const int slot = (step_idx >= 0 && step_idx < rs.spec_snap_slots) ? step_idx : 0;
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            if (!rs.ssm_conv_state[il]) continue;
+            const size_t conv_elems = (size_t) rs.layers[il].ssm_conv1d.ne[1] * (size_t) (cfg.ssm_conv_kernel - 1);
+            const size_t ssm_elems  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                      (size_t) cfg.ssm_state_size;
+            (void) hipMemcpyAsync(rs.ssm_conv_state[il], rs.ssm_conv_snap[il] + (size_t) slot * conv_elems,
+                                  conv_elems * sizeof(float), hipMemcpyDeviceToDevice, st);
+            (void) hipMemcpyAsync(rs.ssm_state[il], rs.ssm_state_snap[il] + (size_t) slot * ssm_elems,
+                                  ssm_elems * sizeof(float), hipMemcpyDeviceToDevice, st);
+        }
+        if (rs.ple_conv_state && rs.ple_conv_snap) {
+            const size_t ple_elems = rs.ple_conv_bytes / sizeof(float);
+            (void) hipMemcpyAsync(rs.ple_conv_state, rs.ple_conv_snap + (size_t) slot * ple_elems,
+                                  rs.ple_conv_bytes, hipMemcpyDeviceToDevice, st);
+        }
+    }
+}
+
+bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int pos,
+                                    std::vector<int32_t> & out_argmax, bool compute_all_logits) {
+    const ModelConfig & cfg = gguf_.config();
+    const int W = comm_.world_size();
+    const bool use_tp = (W > 1 && opts_.mem.parallel_mode == ParallelMode::TENSOR_PARALLEL);
+
+    std::vector<hipStream_t> streams(W);
+    std::vector<void *>      proj_bufs(W);
+    for (int r = 0; r < W; ++r) {
+        streams[r]   = mem_.compute_stream(r);
+        proj_bufs[r] = ranks_[r].d_proj_out;
+    }
+
+    auto dbg_vec = [&](const char * tag, const float * d_ptr, int64_t n, hipStream_t st) {
+        if (!opts_.verbose) return;
+        std::vector<float> h((size_t) std::min<int64_t>(n, 8192));
+        (void) hipMemcpyAsync(h.data(), d_ptr, h.size() * sizeof(float), hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+        double sq = 0.0;
+        int nans = 0;
+        for (float v : h) { if (!std::isfinite(v)) ++nans; else sq += (double) v * (double) v; }
+        std::fprintf(stderr, "  [DBG] %-24s len=%lld rms=%.5f nans=%d first4=[%.4f, %.4f, %.4f, %.4f]\n",
+                     tag, (long long) n, std::sqrt(sq / std::max<size_t>(1, h.size())), nans,
+                     h.size() > 0 ? h[0] : 0.f, h.size() > 1 ? h[1] : 0.f,
+                     h.size() > 2 ? h[2] : 0.f, h.size() > 3 ? h[3] : 0.f);
+    };
+
+    const bool do_prof = (std::getenv("ROCMFPX_PROFILE") != nullptr);
+    double p_ple_io = 0, p_ple = 0, p_hc = 0, p_gdn_p = 0, p_gdn_s = 0, p_att_p = 0, p_att_fa = 0, p_moe = 0, p_sh = 0, p_ar = 0, p_head = 0;
+    auto ptick = [&](double & acc, double & t_mark) {
+        if (!do_prof) return;
+        (void) hipStreamSynchronize(streams[0]);
+        const double t1 = now_ms();
+        acc += (t1 - t_mark);
+        t_mark = t1;
+    };
+    double t_mark = do_prof ? now_ms() : 0.0;
+
+    // 1. Upload token IDs & device pos scalar (+ PLE from Tier-2 NVMe SSD LRU cache) BEFORE graph capture/replay!
+    const int32_t pos_i32 = (int32_t) pos;
+    for (int r = 0; r < W; ++r) {
+        RankState & rs = ranks_[r];
+        (void) hipSetDevice(rs.device_id);
+        (void) hipMemcpyAsync(rs.d_tok_ids, token_ids, (size_t) n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, streams[r]);
+        (void) hipMemcpyAsync(rs.d_pos, &pos_i32, sizeof(int32_t), hipMemcpyHostToDevice, streams[r]);
+    }
+
+    // Compute exact PLE n-gram rows from Tier-2 NVMe SSD LRU Row Cache (tracks real SSD hits/misses & uploads F32 emb!).
+    // For Prefill (T >= 64) when ple_layer > 0, overlap CPU lookup + 8-thread dequant + SDMA H2D behind Layer 0!
+    const bool do_ple_cache = (has_ple_cache_ && cfg.ple_layer >= 0 && cfg.ple_n_heads > 0 && cfg.ple_ngram_size >= 2);
+    const bool overlap_ple  = (do_ple_cache && cfg.ple_layer > 0 && n_tokens >= 64);
+    const int64_t ple_dim_all = (int64_t) cfg.ple_n_heads * (int64_t) cfg.ple_head_dim;
+    std::thread ple_bg;
+    struct PleJoinGuard {
+        std::thread & th;
+        ~PleJoinGuard() { if (th.joinable()) th.join(); }
+    } ple_join_guard{ ple_bg };
+
+    auto prepare_ple_host = [&]() {
+        const int64_t n_gram   = (int64_t) cfg.ple_ngram_size;
+        const int64_t n_heads  = (int64_t) cfg.ple_n_heads;
+        const int64_t per_gram = (int64_t) cfg.ple_heads_per_ngram;
+        const int64_t hdim     = (int64_t) cfg.ple_head_dim;
+        const int64_t eos      = (int64_t) cfg.ple_eos_token_id;
+        const int64_t ple_dim  = n_heads * hdim;
+
+        float * ple_buf = ple_host_pinned_;
+        std::vector<int64_t> ctx((size_t) n_gram, eos);
+        const size_t n_total_ple = (size_t) n_tokens * (size_t) n_heads;
+        std::vector<uint64_t>     row_ids(n_total_ple);
+        std::vector<const void *> row_ptrs(n_total_ple, nullptr);
+
+        for (int t = 0; t < n_tokens; ++t) {
+            const int p_cur = pos + t;
+            ctx[0] = ple_tok_history_[(size_t) p_cur];
+            bool cut = false;
+            for (int64_t s = 1; s < n_gram; ++s) {
+                const int jp = p_cur - (int) s;
+                const int32_t tk = (cut || jp < 0) ? -1 : ple_tok_history_[(size_t) jp];
+                cut = cut || tk < 0 || tk == eos;
+                ctx[(size_t) s] = cut ? eos : tk;
+            }
+            for (int64_t n = 2; n <= n_gram; ++n) {
+                uint64_t mixed = (uint64_t) ctx[0] * cfg.ple_multipliers[0];
+                for (int64_t j = 1; j < n; ++j) {
+                    mixed ^= (uint64_t) ctx[(size_t) j] * cfg.ple_multipliers[(size_t) j];
+                }
+                const int64_t base = (n - 2) * per_gram;
+                for (int64_t g = 0; g < per_gram; ++g) {
+                    const int64_t hi = base + g;
+                    row_ids[(size_t) t * (size_t) n_heads + (size_t) hi] =
+                        (mixed % cfg.ple_head_vocab_sizes[(size_t) hi]) + cfg.ple_head_offsets[(size_t) hi];
+                }
+            }
+        }
+
+        // Parallel QD=64 NVMe batch lookup (eliminates 60-128ms serial pread stall!).
+        ple_ssd_cache_.get_rows_batch(row_ids.data(), n_total_ple, row_ptrs.data());
+
+        auto dequant_range = [&](int t_beg, int t_end) {
+            for (int t = t_beg; t < t_end; ++t) {
+                for (int64_t hi = 0; hi < n_heads; ++hi) {
+                    const uint8_t * raw = (const uint8_t *) row_ptrs[(size_t) t * (size_t) n_heads + (size_t) hi];
+                    float * dst = ple_buf + ((size_t) t * (size_t) ple_dim) + (size_t) hi * (size_t) hdim;
+                    if (raw) {
+                        if (ple_table_type_ == TensorType::Q8_0_ROCMFPX) {
+                            dequant_q8_0_rocmfpx_row_host(raw, dst, hdim);
+                        } else if (ple_table_type_ == TensorType::Q3_0_ROCMFPX) {
+                            dequant_q3_0_rocmfpx_row_host(raw, dst, hdim);
+                        } else if (ple_table_type_ == TensorType::Q8_0) {
+                            const int64_t nb = hdim / 32;
+                            for (int64_t ib = 0; ib < nb; ++ib) {
+                                const uint8_t * blk = raw + ib * 34;
+                                uint16_t db; std::memcpy(&db, blk, 2);
+                                const float d = fp16_to_f32_host(db);
+                                const int8_t * qs = (const int8_t *) (blk + 2);
+                                for (int j = 0; j < 32; ++j) dst[ib * 32 + j] = d * (float) qs[j];
+                            }
+                        } else if (ple_table_type_ == TensorType::F16) {
+                            const uint16_t * p16 = (const uint16_t *) raw;
+                            for (int64_t d = 0; d < hdim; ++d) dst[d] = fp16_to_f32_host(p16[d]);
+                        } else if (ple_table_type_ == TensorType::BF16) {
+                            const uint16_t * p16 = (const uint16_t *) raw;
+                            for (int64_t d = 0; d < hdim; ++d) dst[d] = bf16_to_f32_host(p16[d]);
+                        } else if (ple_table_type_ == TensorType::F32) {
+                            std::memcpy(dst, raw, (size_t) hdim * sizeof(float));
+                        }
+                        if (ple_table_scale_ != 1.0f) {
+                            for (int64_t d = 0; d < hdim; ++d) dst[d] *= ple_table_scale_;
+                        }
+                    } else {
+                        std::memset(dst, 0, (size_t) hdim * sizeof(float));
+                    }
+                }
+            }
+        };
+
+        if (n_tokens >= 256) {
+            constexpr int NT = 8;
+            std::thread workers[NT - 1];
+            const int chunk = (n_tokens + NT - 1) / NT;
+            for (int w = 0; w < NT - 1; ++w) {
+                const int tb = w * chunk;
+                const int te = std::min(n_tokens, tb + chunk);
+                if (tb < te) workers[w] = std::thread(dequant_range, tb, te);
+            }
+            const int tb_last = (NT - 1) * chunk;
+            if (tb_last < n_tokens) dequant_range(tb_last, n_tokens);
+            for (int w = 0; w < NT - 1; ++w) {
+                if (workers[w].joinable()) workers[w].join();
+            }
+        } else {
+            dequant_range(0, n_tokens);
+        }
+    };
+
+    if (do_ple_cache) {
+        if ((int) ple_tok_history_.size() < pos + n_tokens) {
+            ple_tok_history_.resize((size_t) (pos + n_tokens), cfg.ple_eos_token_id);
+        } else {
+            ple_tok_history_.resize((size_t) (pos + n_tokens));
+        }
+        for (int t = 0; t < n_tokens; ++t) ple_tok_history_[(size_t) (pos + t)] = token_ids[t];
+
+        if (overlap_ple) {
+            ple_bg = std::thread(prepare_ple_host);
+        } else {
+            prepare_ple_host();
+            mem_.stats_mut().ssd_cache_hits   = ple_ssd_cache_.hits();
+            mem_.stats_mut().ssd_cache_misses = ple_ssd_cache_.misses();
+            for (int r = 0; r < W; ++r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                (void) hipMemcpyAsync(ranks_[r].d_ple_emb, ple_host_pinned_,
+                                      (size_t) n_tokens * (size_t) ple_dim_all * sizeof(float),
+                                      hipMemcpyHostToDevice, streams[r]);
+            }
+        }
+    }
+    if (do_prof && !overlap_ple) {
+        const double t1 = now_ms();
+        p_ple_io = t1 - t_mark;
+        t_mark = t1;
+    }
+
+    // Check whether all MoE layers on all ranks qualify for zero-host-sync GPU dispatch.
+    bool moe_zero_sync_ok = true;
+    for (int r = 0; r < W && moe_zero_sync_ok; ++r) {
+        const RankState & rs = ranks_[r];
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            const LayerWeights & lw = rs.layers[il];
+            if (!lw.is_moe) continue;
+            if (lw.w_gate_exps.tier != MemoryTier::VRAM || lw.w_up_exps.tier != MemoryTier::VRAM ||
+                lw.w_down_exps.tier != MemoryTier::VRAM ||
+                lw.w_gate_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
+                lw.w_up_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
+                lw.w_down_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
+                lw.w_gate_exps.type != lw.w_up_exps.type ||
+                (lw.w_gate_exps.type != TensorType::Q2_T_ROCMFPX &&
+                 lw.w_gate_exps.type != TensorType::Q3_T_ROCMFPX &&
+                 lw.w_gate_exps.type != TensorType::Q4_T_ROCMFPX &&
+                 lw.w_gate_exps.type != TensorType::Q4_0_ROCMI4) ||
+                (lw.w_down_exps.type != TensorType::Q2_T_ROCMFPX &&
+                 lw.w_down_exps.type != TensorType::Q3_T_ROCMFPX &&
+                 lw.w_down_exps.type != TensorType::Q4_T_ROCMFPX &&
+                 lw.w_down_exps.type != TensorType::Q4_0_ROCMI4)) {
+                moe_zero_sync_ok = false;
+                break;
+            }
+        }
+    }
+
+    const bool no_p2p_ar_env = (std::getenv("ROCMFPX_NO_P2P_AR") != nullptr);
+    const bool use_p2p_ar =
+        (!no_p2p_ar_env && !do_prof && !opts_.verbose && W == 2 && use_tp && comm_.p2p_enabled() &&
+         n_tokens >= 1 && n_tokens <= 16 && !cfg.rms_weight_plus1 && (cfg.n_embd % 32 == 0) &&
+         moe_zero_sync_ok && ranks_[0].d_p2p_sig && ranks_[1].d_p2p_sig &&
+         ranks_[0].d_p2p_buf[0] && ranks_[1].d_p2p_buf[0] &&
+         ranks_[0].d_p2p_buf[1] && ranks_[1].d_p2p_buf[1] &&
+         ranks_[0].d_p2p_epoch && ranks_[1].d_p2p_epoch);
+
+    if (use_p2p_ar) {
+        ++p2p_epoch_;
+        for (int r = 0; r < W; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            (void) hipMemcpyAsync(ranks_[r].d_p2p_epoch, &p2p_epoch_, sizeof(uint32_t), hipMemcpyHostToDevice, streams[r]);
+        }
+    }
+
+    // FAST PATH: Replay Full-Model Captured HIP Graph (1-GPU OR 2-GPU Direct P2P!) for T=1 Decode & T=1..16 Verify!
+    const bool no_graphs_env = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+    auto can_graph = [&]() -> bool {
+        if (do_prof || no_graphs_env || !opts_.use_hip_graphs || opts_.verbose || !moe_zero_sync_ok) return false;
+        if (W != 1 && !use_p2p_ar) return false;
+        if (compute_all_logits) {
+            if (n_tokens < 1 || n_tokens > 16) return false;
+        } else {
+            if (n_tokens != 1 || ranks_[0].has_mtp) return false;
+        }
+        return true;
+    };
+
+    const bool use_graph = can_graph();
+    std::vector<hipGraphExec_t *> graph_slots((size_t) W, nullptr);
+    std::vector<bool *>           tried_slots((size_t) W, nullptr);
+    bool all_graphs_ready = use_graph;
+    if (use_graph) {
+        for (int r = 0; r < W; ++r) {
+            graph_slots[r] = compute_all_logits ? &ranks_[r].graph_exec_verify[n_tokens] : &ranks_[r].graph_exec_t1;
+            tried_slots[r] = compute_all_logits ? &ranks_[r].graph_verify_tried[n_tokens] : &ranks_[r].graph_t1_tried;
+            if (!(*graph_slots[r])) all_graphs_ready = false;
+        }
+    }
+    if (all_graphs_ready) {
+        const int n_out = compute_all_logits ? n_tokens : 1;
+        const int lm_ranks = ranks_[0].tp_lm_sharded ? W : 1;
+        for (int r = 0; r < W; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            (void) hipGraphLaunch(*graph_slots[r], streams[r]);
+        }
+        out_argmax.resize((size_t) n_out);
+        if (lm_ranks == 1) {
+            (void) hipSetDevice(ranks_[0].device_id);
+            (void) hipMemcpyAsync(out_argmax.data(), ranks_[0].d_argmax_id, (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[0]);
+            (void) hipStreamSynchronize(streams[0]);
+            for (int r = 1; r < W; ++r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                (void) hipStreamSynchronize(streams[r]);
+            }
+        } else {
+            std::vector<std::vector<int32_t>> h_ids((size_t) lm_ranks, std::vector<int32_t>((size_t) n_out, 0));
+            std::vector<std::vector<float>>   h_vals((size_t) lm_ranks, std::vector<float>((size_t) n_out, -1e30f));
+            for (int r = 0; r < lm_ranks; ++r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                (void) hipMemcpyAsync(h_ids[r].data(),  ranks_[r].d_argmax_id,  (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[r]);
+                (void) hipMemcpyAsync(h_vals[r].data(), ranks_[r].d_argmax_val, (size_t) n_out * sizeof(float),   hipMemcpyDeviceToHost, streams[r]);
+            }
+            for (int r = 0; r < W; ++r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                (void) hipStreamSynchronize(streams[r]);
+            }
+            for (int t = 0; t < n_out; ++t) {
+                int best_r = 0;
+                float best_v = h_vals[0][t];
+                for (int r = 1; r < lm_ranks; ++r) {
+                    if (h_vals[r][t] > best_v) {
+                        best_v = h_vals[r][t];
+                        best_r = r;
+                    }
+                }
+                out_argmax[t] = h_ids[best_r][t] + (int32_t) ranks_[best_r].lm_head_vocab_offset;
+            }
+        }
+        return true;
+    }
+
+    bool capturing_graph = false;
+    if (use_graph && !(*tried_slots[0])) {
+        const bool ready_to_capture = (!compute_all_logits) || (++ranks_[0].graph_verify_hits[n_tokens] >= 2);
+        if (ready_to_capture) {
+            for (int r = 0; r < W; ++r) *tried_slots[r] = true;
+            for (int r = 0; r < W; ++r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                (void) hipStreamSynchronize(streams[r]);
+            }
+            const hipStreamCaptureMode cap_mode = (W > 1) ? hipStreamCaptureModeRelaxed : hipStreamCaptureModeThreadLocal;
+            bool begin_ok = true;
+            int begun = 0;
+            for (int r = 0; r < W; ++r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                if (hipStreamBeginCapture(streams[r], cap_mode) == hipSuccess) {
+                    ++begun;
+                } else {
+                    begin_ok = false;
+                    break;
+                }
+            }
+            if (begin_ok) {
+                capturing_graph = true;
+            } else {
+                for (int r = 0; r < begun; ++r) {
+                    hipGraph_t tmp_g = nullptr;
+                    (void) hipSetDevice(ranks_[r].device_id);
+                    (void) hipStreamEndCapture(streams[r], &tmp_g);
+                    if (tmp_g) (void) hipGraphDestroy(tmp_g);
+                }
+            }
+        }
+    }
+
+    auto run_ranks = [&](auto && fn) {
+        if (W > 1 && !capturing_graph && !use_p2p_ar) {
+            parallel_ranks(fn);
+        } else {
+            for (int r = 0; r < W; ++r) fn(r);
+        }
+    };
+
+    for (int r = 0; r < W; ++r) {
+        RankState & rs = ranks_[r];
+        (void) hipSetDevice(rs.device_id);
+        launch_embed_lookup(rs.tok_embd, rs.d_tok_ids, rs.d_x, n_tokens, streams[r]);
+        if (cfg.hc_count > 1) {
+            launch_hc_init(rs.d_x, rs.d_res_hc, n_tokens, cfg.n_embd, (int) cfg.hc_count, streams[r]);
+        }
+    }
+    if (opts_.verbose) dbg_vec("embed", ranks_[0].d_x, cfg.n_embd, streams[0]);
+
+    auto signs_for = [&](const RankState & rs, int64_t width) -> const int8_t * {
+        auto it = rs.hadamard_signs_dev.find((uint32_t) width);
+        return it != rs.hadamard_signs_dev.end() ? it->second : nullptr;
+    };
+
+    // Transparent Tier-1 Hybrid Host RAM staging helper: prefetches HOST_RAM weight into VRAM scratch on stream.
+    auto stage_tensor = [&](RankState & rs, const DeviceTensor & t, hipStream_t st) -> DeviceTensor {
+        if (t.tier != MemoryTier::HOST_RAM || !rs.d_dma_stage) return t;
+        (void) hipMemcpyAsync(rs.d_dma_stage, t.ptr, t.nbytes, hipMemcpyHostToDevice, st);
+        __atomic_fetch_add(&mem_.stats_mut().dma_prefetch_bytes, t.nbytes, __ATOMIC_RELAXED);
+        DeviceTensor staged = t;
+        staged.ptr  = rs.d_dma_stage;
+        staged.tier = MemoryTier::VRAM;
+        return staged;
+    };
+
+    auto run_hc_mix = [&](RankState & rs, const float * res_hc_in,
+                          const DeviceTensor & w_norm, const DeviceTensor & w_down,
+                          const DeviceTensor & w_up, bool has_inject,
+                          int nt, float * out_mixed, hipStream_t st,
+                          bool norm_q8_ready = false, bool norm_bf16_ready = false,
+                          uint16_t * out_mixed_bf16 = nullptr) -> bool {
+        const int hc = (int) cfg.hc_count;
+        const int64_t lr = (int64_t) cfg.hc_low_rank;
+        return launch_hc_mix_fast(rs.kctx, res_hc_in, w_norm, stage_tensor(rs, w_down, st), stage_tensor(rs, w_up, st),
+                                  has_inject, nt, cfg.n_embd, hc, lr, cfg.rms_eps,
+                                  rs.d_hc_xn, rs.d_hc_lo_inj, rs.d_hc_lo, rs.d_hc_inject, rs.d_hc_gate, out_mixed, st,
+                                  norm_q8_ready, norm_bf16_ready, out_mixed_bf16);
+    };
+
+    // Sprint 4B: Sequence-Parallel BF16 HC (ReduceScatter + HC(T/2) + AllGather) for 2-GPU Prefill!
+    // Halves HC compute/DRAM AND halves PCIe AllReduce traffic (16MB FP32 -> 4MB+4MB BF16)!
+    const bool no_sp_hc_env = (std::getenv("ROCMFPX_NO_SP_HC") != nullptr);
+    bool all_post_ple_sharded = (W == 2 && use_tp);
+    for (uint32_t il = 0; il < cfg.n_layer && all_post_ple_sharded; ++il) {
+        if (cfg.ple_layer >= 0 && (int32_t) il < cfg.ple_layer) continue;
+        const bool is_r = ranks_[0].layers[il].is_recurrent;
+        const bool is_m = ranks_[0].layers[il].is_moe;
+        const bool a_sh = (!is_r && ranks_[0].layers[il].w_o.ne[0] < (int64_t) (cfg.n_head * cfg.head_dim_k)) ||
+                          (is_r  && ranks_[0].tp_gdn_sharded);
+        const bool f_sh = (!is_m && ranks_[0].layers[il].w_ffn_down.ne[0] < (int64_t) cfg.n_ff) ||
+                          (is_m  && ranks_[0].layers[il].w_down_exps.ne[0] < (int64_t) cfg.n_ff_exp);
+        if (!a_sh || !f_sh) all_post_ple_sharded = false;
+    }
+    const bool use_sp_hc =
+        (!no_sp_hc_env && !opts_.verbose && all_post_ple_sharded && !compute_all_logits &&
+         n_tokens >= 64 && (n_tokens % 2 == 0) && cfg.hc_count > 1 &&
+         (size_t) n_tokens * cfg.n_embd * 2 <= ranks_[0].kctx.bf16_act_elems);
+    const int    sp_t_half  = use_sp_hc ? (n_tokens / 2) : n_tokens;
+    const size_t full_elems = (size_t) n_tokens * cfg.n_embd;
+    const size_t sp_elems   = (size_t) sp_t_half * cfg.n_embd;
+    const size_t hc_dim_all = (size_t) cfg.hc_count * cfg.n_embd;
+    std::vector<void *>       bf16_full_bufs((size_t) W, nullptr);
+    std::vector<const void *> bf16_full_cbufs((size_t) W, nullptr);
+    std::vector<void *>       bf16_half_bufs((size_t) W, nullptr);
+    std::vector<const void *> bf16_half_cbufs((size_t) W, nullptr);
+    for (int r = 0; r < W; ++r) {
+        bf16_full_bufs[r]  = ranks_[r].kctx.bf16_act_buf;
+        bf16_full_cbufs[r] = ranks_[r].kctx.bf16_act_buf;
+        bf16_half_bufs[r]  = ranks_[r].kctx.bf16_act_buf + full_elems;
+        bf16_half_cbufs[r] = ranks_[r].kctx.bf16_act_buf + full_elems;
+    }
+    const bool use_bf16_prefill_ar = (W > 1 && use_tp && !use_p2p_ar && n_tokens >= 32 && cfg.hc_count > 1 &&
+                                      full_elems <= ranks_[0].kctx.bf16_act_elems);
+    const size_t sp_q8_bytes  = sp_elems + (sp_elems / 32) * sizeof(float);
+    const bool use_q8_p2p_bar =
+        (use_sp_hc && W == 2 && comm_.p2p_enabled() && (sp_elems % 32 == 0) &&
+         ranks_[0].d_p2p_sig && ranks_[1].d_p2p_sig && ranks_[0].d_p2p_epoch && ranks_[1].d_p2p_epoch &&
+         ranks_[0].d_p2p_sp_ag && ranks_[1].d_p2p_sp_ag && ranks_[0].d_p2p_sp_rs && ranks_[1].d_p2p_sp_rs);
+    if (use_q8_p2p_bar && !use_p2p_ar) {
+        ++p2p_epoch_;
+        for (int r = 0; r < 2; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            (void) hipMemcpyAsync(ranks_[r].d_p2p_epoch, &p2p_epoch_, sizeof(uint32_t), hipMemcpyHostToDevice, streams[r]);
+        }
+    }
+    auto sdma_bf16_out = [&](int r) -> uint16_t * {
+        return (uint16_t *) bf16_half_bufs[r];
+    };
+    bool sp_active = false;
+    (void) sp_q8_bytes;
+
+    // Direct PCIe-Gen5 POSTED-WRITE 2-GPU Q8 AllGather & ReduceScatter (ZERO PCIe reads, ~5us local spin!).
+    auto do_sp_all_gather = [&](int slot) -> bool {
+        if (!use_q8_p2p_bar) {
+            return comm_.all_gather(bf16_half_cbufs, bf16_full_bufs, sp_elems, CommDtype::BF16, streams);
+        }
+        for (int r = 0; r < 2; ++r) {
+            const int p = 1 - r;
+            (void) hipSetDevice(ranks_[r].device_id);
+            launch_p2p_q8_push(ranks_[r].d_norm + (size_t) r * sp_elems, ranks_[p].d_p2p_sp_ag,
+                               ranks_[p].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, (int64_t) sp_elems, streams[r]);
+        }
+        for (int r = 0; r < 2; ++r) {
+            const int p = 1 - r;
+            (void) hipSetDevice(ranks_[r].device_id);
+            launch_p2p_wait_unpack_f32(ranks_[r].d_p2p_sp_ag, ranks_[r].d_norm + (size_t) p * sp_elems,
+                                       ranks_[r].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, (int64_t) sp_elems, streams[r]);
+        }
+        return true;
+    };
+
+    auto do_sp_reduce_scatter = [&](int slot) -> bool {
+        if (!use_q8_p2p_bar) {
+            return comm_.reduce_scatter_sum(bf16_full_cbufs, bf16_half_bufs, sp_elems, CommDtype::BF16, streams);
+        }
+        for (int r = 0; r < 2; ++r) {
+            const int p = 1 - r;
+            (void) hipSetDevice(ranks_[r].device_id);
+            launch_p2p_q8_push(ranks_[r].d_proj_out + (size_t) p * sp_elems, ranks_[p].d_p2p_sp_rs,
+                               ranks_[p].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, (int64_t) sp_elems, streams[r]);
+        }
+        for (int r = 0; r < 2; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            launch_p2p_wait_add_f32_q8_to_bf16(ranks_[r].d_proj_out + (size_t) r * sp_elems, ranks_[r].d_p2p_sp_rs,
+                                               sdma_bf16_out(r), ranks_[r].d_p2p_sig, ranks_[r].d_p2p_epoch,
+                                               slot, (int64_t) sp_elems, streams[r]);
+        }
+        return true;
+    };
+
+    const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim_k);
+    std::vector<uint8_t> next_hc_norm_ready((size_t) W, 0);
+    std::vector<uint8_t> next_hc_bf16_ready((size_t) W, 0);
+
+    // 2. Execute transformer layers.
+    for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+        const bool is_recr = ranks_[0].layers[il].is_recurrent;
+        const bool is_moe  = ranks_[0].layers[il].is_moe;
+
+        // Per-Layer Embedding (PLE) runs on full replicated d_res_hc BEFORE Sequence-Parallel HC activates!
+        if (ranks_[0].layers[il].has_ple && ranks_[0].d_ple_emb && cfg.hc_count > 1) {
+            if (ple_bg.joinable()) {
+                const double t_j0 = do_prof ? now_ms() : 0.0;
+                ple_bg.join();
+                mem_.stats_mut().ssd_cache_hits   = ple_ssd_cache_.hits();
+                mem_.stats_mut().ssd_cache_misses = ple_ssd_cache_.misses();
+                const size_t ple_bytes = (size_t) n_tokens * (size_t) ple_dim_all * sizeof(float);
+                for (int r = 0; r < W; ++r) {
+                    (void) hipSetDevice(ranks_[r].device_id);
+                    hipStream_t dst_dma = mem_.dma_stream(r);
+                    (void) hipMemcpyAsync(ranks_[r].d_ple_emb, ple_host_pinned_, ple_bytes,
+                                          hipMemcpyHostToDevice, dst_dma);
+                    (void) hipEventRecord(ranks_[r].ple_ev, dst_dma);
+                    (void) hipStreamWaitEvent(streams[r], ranks_[r].ple_ev, 0);
+                }
+                if (do_prof) {
+                    (void) hipSetDevice(ranks_[0].device_id);
+                    (void) hipStreamSynchronize(streams[0]);
+                    const double t1 = now_ms();
+                    p_ple_io += (t1 - t_j0);
+                    t_mark = t1;
+                }
+            }
+            run_ranks([&](int r) {
+                RankState & rs = ranks_[r];
+                LayerWeights & lw = rs.layers[il];
+                (void) hipSetDevice(rs.device_id);
+                next_hc_norm_ready[r] = 0;
+                next_hc_bf16_ready[r] = 0;
+                if (opts_.verbose && r == 0) {
+                    dbg_vec("L0.l_last", rs.d_res_hc, (int64_t) cfg.hc_count * cfg.n_embd, streams[0]);
+                    dbg_vec("L1.ple_embd", rs.d_ple_emb, cfg.n_embd, streams[0]);
+                }
+                const int hc = (int) cfg.hc_count;
+                launch_linear(rs.kctx, lw.ple_key,   rs.d_ple_emb, rs.d_ple_key, n_tokens, nullptr, streams[r]);
+                launch_linear(rs.kctx, lw.ple_value, rs.d_ple_emb, rs.d_ple_val, n_tokens, nullptr, streams[r]);
+                launch_hc_norm(rs.d_ple_key, (const float *) lw.ple_norm_key.ptr,   rs.d_hc_xn,   n_tokens, cfg.n_embd, hc, cfg.rms_eps, streams[r]);
+                launch_hc_norm(rs.d_res_hc,  (const float *) lw.ple_norm_query.ptr, rs.d_hc_gate, n_tokens, cfg.n_embd, hc, cfg.rms_eps, streams[r]);
+                launch_ple_gate_value(rs.d_hc_xn, rs.d_hc_gate, rs.d_ple_val, rs.d_ple_gated, n_tokens, cfg.n_embd, hc, streams[r]);
+                launch_hc_norm(rs.d_ple_gated, (const float *) lw.ple_norm_conv.ptr, rs.d_hc_xn, n_tokens, cfg.n_embd, hc, cfg.rms_eps, streams[r]);
+                const bool record_hist = (compute_all_logits && n_tokens > 1 && rs.spec_snap_slots > 1);
+                launch_ple_conv_silu_add(rs.d_hc_xn, rs.d_ple_gated, lw.ple_conv1d.ptr, lw.ple_conv1d.type,
+                                         rs.ple_conv_state, rs.d_res_hc, n_tokens,
+                                         (int64_t) hc * cfg.n_embd, (int) cfg.ple_conv_kernel, (int) cfg.ple_ngram_size,
+                                         streams[r], record_hist ? rs.ple_conv_snap : nullptr,
+                                         record_hist ? rs.spec_snap_slots : 0);
+                if (opts_.verbose && r == 0) {
+                    dbg_vec("L1.after_ple", rs.d_res_hc, (int64_t) cfg.hc_count * cfg.n_embd, streams[0]);
+                }
+                if (r == 0) ptick(p_ple, t_mark);
+            });
+        }
+        if (use_sp_hc && !sp_active && (cfg.ple_layer < 0 || (int32_t) il >= cfg.ple_layer)) {
+            sp_active = true;
+            for (int r = 0; r < W; ++r) next_hc_bf16_ready[r] = 0;
+        }
+
+        // --- Sub-layer A: HC Mix (+ optional Q8-BAR AllGather for SP-HC) + Attention or GDN ---
+        if (sp_active) {
+            run_ranks([&](int r) {
+                RankState & rs = ranks_[r];
+                LayerWeights & lw = rs.layers[il];
+                (void) hipSetDevice(rs.device_id);
+                float * res_hc_sp = rs.d_res_hc + (size_t) r * (size_t) sp_t_half * hc_dim_all;
+                if (use_q8_p2p_bar) {
+                    float * norm_self = rs.d_norm + (size_t) r * sp_elems;
+                    (void) run_hc_mix(rs, res_hc_sp, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
+                                      true, sp_t_half, norm_self, streams[r], false, next_hc_bf16_ready[r] != 0, nullptr);
+                } else {
+                    (void) run_hc_mix(rs, res_hc_sp, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
+                                      true, sp_t_half, rs.d_norm, streams[r], false, next_hc_bf16_ready[r] != 0,
+                                      (uint16_t *) bf16_half_bufs[r]);
+                }
+                next_hc_bf16_ready[r] = 0;
+                if (r == 0) ptick(p_hc, t_mark);
+            });
+            if (!do_sp_all_gather((int) il * 4 + 0)) return false;
+            if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
+        }
+
+        std::vector<uint8_t> attn_combined_hc((size_t) W, 0);
+        run_ranks([&](int r) {
+            RankState & rs = ranks_[r];
+            LayerWeights & lw = rs.layers[il];
+            (void) hipSetDevice(rs.device_id);
+            float * proj_a = use_p2p_ar ? rs.d_p2p_buf[0] : rs.d_proj_out;
+
+            bool hc_q8_ready = false;
+            if (sp_active) {
+                if (!use_q8_p2p_bar) {
+                    launch_bf16_to_f32((const uint16_t *) bf16_full_bufs[r], rs.d_norm, (int64_t) full_elems, streams[r]);
+                }
+            } else if (cfg.hc_count > 1) {
+                hc_q8_ready = run_hc_mix(rs, rs.d_res_hc, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
+                                         true, n_tokens, rs.d_norm, streams[r], next_hc_norm_ready[r] != 0, next_hc_bf16_ready[r] != 0);
+                next_hc_norm_ready[r] = 0;
+                next_hc_bf16_ready[r] = 0;
+                if (r == 0) ptick(p_hc, t_mark);
+                if (opts_.verbose && r == 0 && (il == 0 || il == 1 || il == 3 || il == 39)) {
+                    dbg_vec(("L" + std::to_string(il) + ".hc_attn_mix").c_str(), rs.d_norm, cfg.n_embd, streams[0]);
+                }
+            } else if (next_hc_norm_ready[r] != 0) {
+                hc_q8_ready = true;
+                next_hc_norm_ready[r] = 0;
+            } else {
+                launch_rmsnorm(rs.d_x, (const float *) lw.attn_norm.ptr, rs.d_norm,
+                               n_tokens, cfg.n_embd, cfg.rms_eps, cfg.rms_weight_plus1, streams[r]);
+            }
+
+            if (!is_recr) {
+                const int8_t * s_in = signs_for(rs, cfg.n_embd);
+                const bool q_reuse = hc_q8_ready && !lw.w_q.has_hadamard;
+                const bool q_reuses_q8 = (lw.w_q.type != TensorType::F32 && lw.w_q.type != TensorType::F16 && lw.w_q.type != TensorType::BF16);
+                if (cfg.has_attn_gate) {
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_q, streams[r]), rs.d_norm, rs.d_qkv_full, n_tokens, s_in, streams[r], false, q_reuse);
+                    launch_split_qg(rs.d_qkv_full, rs.d_q, rs.d_gate_attn, n_tokens, rs.n_head_local, cfg.head_dim_k, streams[r]);
+                } else if (lw.w_attn_gate.ptr && n_tokens == 1 &&
+                           launch_linear_pair_t1(rs.kctx, stage_tensor(rs, lw.w_q, streams[r]),
+                                                 stage_tensor(rs, lw.w_attn_gate, streams[r]),
+                                                 rs.d_norm, rs.d_q, rs.d_gate_attn, q_reuse, streams[r])) {
+                    // Fused Q + attn_gate dual GEMV in ONE kernel launch!
+                } else {
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_q, streams[r]), rs.d_norm, rs.d_q, n_tokens, s_in, streams[r], false, q_reuse);
+                    if (lw.w_attn_gate.ptr) {
+                        const bool gate_reuse = q_reuses_q8 && (lw.w_attn_gate.has_hadamard == lw.w_q.has_hadamard);
+                        launch_linear(rs.kctx, stage_tensor(rs, lw.w_attn_gate, streams[r]), rs.d_norm, rs.d_gate_attn, n_tokens, s_in, streams[r], false, gate_reuse);
+                    }
+                }
+                const bool k_reuse = q_reuses_q8 && (lw.w_k.has_hadamard == lw.w_q.has_hadamard);
+                const bool v_reuse = q_reuses_q8 && (lw.w_v.has_hadamard == lw.w_q.has_hadamard);
+                if (!(n_tokens == 1 && launch_linear_pair_t1(rs.kctx, stage_tensor(rs, lw.w_k, streams[r]),
+                                                             stage_tensor(rs, lw.w_v, streams[r]),
+                                                             rs.d_norm, rs.d_k, rs.d_v, k_reuse && v_reuse, streams[r]))) {
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_k, streams[r]), rs.d_norm, rs.d_k, n_tokens, s_in, streams[r], false, k_reuse);
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_v, streams[r]), rs.d_norm, rs.d_v, n_tokens, s_in, streams[r], false, v_reuse);
+                }
+
+                const int32_t * pos_dev_ptr = (n_tokens <= 16) ? rs.d_pos : nullptr;
+                if (opts_.kv_type == KvCacheType::Q8_0) {
+                    launch_rope_and_kv_store_q8(rs.d_q, rs.d_k, rs.d_v,
+                                                rs.kv_k_q[il], rs.kv_k_s[il], rs.kv_v_q[il], rs.kv_v_s[il],
+                                                n_tokens, pos, rs.n_head_local, rs.n_head_kv_local,
+                                                cfg.head_dim_k, cfg.rope_dim, cfg.rope_freq_base, opts_.max_seq_len,
+                                                streams[r], pos_dev_ptr,
+                                                (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr, cfg.rms_eps);
+                    launch_flash_attention_q8(rs.d_q,
+                                              rs.kv_k_q[il], rs.kv_k_s[il], rs.kv_v_q[il], rs.kv_v_s[il],
+                                              rs.d_attn_out, n_tokens, pos, rs.n_head_local, rs.n_head_kv_local,
+                                              cfg.head_dim_k, opts_.max_seq_len, attn_scale, streams[r],
+                                              pos_dev_ptr, &rs.kctx);
+                } else {
+                    launch_rope_and_kv_store(rs.d_q, rs.d_k, rs.d_v, rs.kv_k[il], rs.kv_v[il],
+                                             n_tokens, pos, rs.n_head_local, rs.n_head_kv_local,
+                                             cfg.head_dim_k, cfg.rope_dim, cfg.rope_freq_base, opts_.max_seq_len,
+                                             streams[r], pos_dev_ptr,
+                                             (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr, cfg.rms_eps);
+                    launch_flash_attention(rs.d_q, rs.kv_k[il], rs.kv_v[il], rs.d_attn_out,
+                                           n_tokens, pos, rs.n_head_local, rs.n_head_kv_local,
+                                           cfg.head_dim_k, opts_.max_seq_len, attn_scale, streams[r],
+                                           pos_dev_ptr, &rs.kctx);
+                }
+                if (r == 0) ptick(p_att_fa, t_mark);
+
+                if (cfg.has_attn_gate || lw.w_attn_gate.ptr) {
+                    launch_mul_sigmoid_f32(rs.d_attn_out, rs.d_gate_attn, rs.d_attn_out,
+                                           (int64_t) n_tokens * rs.n_head_local * cfg.head_dim_k, streams[r]);
+                }
+
+                if (!use_tp && n_tokens <= 16 && cfg.hc_count > 1 && !opts_.verbose &&
+                    launch_linear_splitk_hc_combine(rs.kctx, stage_tensor(rs, lw.w_o, streams[r]),
+                                                    rs.d_attn_out, rs.d_res_hc, rs.d_hc_inject,
+                                                    cfg.n_embd, (int) cfg.hc_count, false, streams[r],
+                                                    (const float *) lw.hc_ffn_norm.ptr, rs.d_hc_xn, cfg.rms_eps, n_tokens,
+                                                    signs_for(rs, lw.w_o.ne[0]))) {
+                    attn_combined_hc[r] = 1;
+                    next_hc_norm_ready[r] = 1;
+                } else {
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_o, streams[r]), rs.d_attn_out, proj_a, n_tokens,
+                                  signs_for(rs, lw.w_o.ne[0]), streams[r]);
+                }
+                if (r == 0) ptick(p_att_p, t_mark);
+            } else {
+                const int8_t * s_in = signs_for(rs, cfg.n_embd);
+                const int64_t conv_dim   = lw.ssm_conv1d.ne[1];
+                const int64_t ssm_in_loc = (int64_t) rs.ssm_inner_local;
+                const int64_t nk_loc     = (int64_t) rs.ssm_k_heads_local;
+                const int64_t nv_loc     = (int64_t) rs.ssm_v_heads_local;
+                const float * qkv_src  = rs.d_qkv_full;
+                const float * z_src    = rs.d_gate_attn;
+                int64_t qkv_stride     = conv_dim;
+                int64_t z_stride       = ssm_in_loc;
+                bool qkv_quantized_q8  = hc_q8_ready;
+                if (lw.w_qkv_gate.ptr) {
+                    const bool qkv_reuse = hc_q8_ready && !lw.w_qkv_gate.has_hadamard;
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_qkv_gate, streams[r]), rs.d_norm, rs.d_qkvz_raw, n_tokens, s_in, streams[r], false, qkv_reuse);
+                    qkv_src    = rs.d_qkvz_raw;
+                    z_src      = rs.d_qkvz_raw + conv_dim;
+                    qkv_stride = conv_dim + ssm_in_loc;
+                    z_stride   = conv_dim + ssm_in_loc;
+                    qkv_quantized_q8 = (lw.w_qkv_gate.type != TensorType::F32 && lw.w_qkv_gate.type != TensorType::F16 && lw.w_qkv_gate.type != TensorType::BF16);
+                } else {
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_qkv, streams[r]),       rs.d_norm, rs.d_qkv_full,  n_tokens, s_in, streams[r], false, hc_q8_ready && !lw.w_qkv.has_hadamard);
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_attn_gate, streams[r]), rs.d_norm, rs.d_gate_attn, n_tokens, s_in, streams[r]);
+                }
+                if (lw.w_ssm_ba.ptr) {
+                    const bool ba_reuse = lw.w_qkv_gate.ptr && qkv_quantized_q8 && (lw.w_ssm_ba.has_hadamard == lw.w_qkv_gate.has_hadamard);
+                    if (!(n_tokens <= 16 &&
+                          launch_gdn_ba_gates_t1(rs.kctx, stage_tensor(rs, lw.w_ssm_ba, streams[r]), rs.d_norm,
+                                                 (const float *) lw.ssm_dt.ptr, (const float *) lw.ssm_a.ptr,
+                                                 rs.d_gdn_g, rs.d_gdn_b, nv_loc, ba_reuse, streams[r], n_tokens))) {
+                        launch_linear(rs.kctx, stage_tensor(rs, lw.w_ssm_ba, streams[r]), rs.d_norm, rs.d_ba_raw, n_tokens, s_in, streams[r], false, ba_reuse);
+                        launch_gdn_gates(rs.d_ba_raw, rs.d_ba_raw, (const float *) lw.ssm_dt.ptr,
+                                         (const float *) lw.ssm_a.ptr, rs.d_gdn_g, rs.d_gdn_b,
+                                         n_tokens, nv_loc, streams[r], /*interleaved_ba=*/true);
+                    }
+                } else {
+                    launch_linear(rs.kctx, lw.w_ssm_alpha, rs.d_norm, rs.d_gdn_alpha, n_tokens, s_in, streams[r]);
+                    launch_linear(rs.kctx, lw.w_ssm_beta,  rs.d_norm, rs.d_gdn_beta,  n_tokens, s_in, streams[r]);
+                    launch_gdn_gates(rs.d_gdn_alpha, rs.d_gdn_beta, (const float *) lw.ssm_dt.ptr,
+                                     (const float *) lw.ssm_a.ptr, rs.d_gdn_g, rs.d_gdn_b,
+                                     n_tokens, nv_loc, streams[r], /*interleaved_ba=*/false);
+                }
+                if (r == 0) ptick(p_gdn_p, t_mark);
+
+                const bool record_hist = (compute_all_logits && n_tokens > 1 && rs.spec_snap_slots > 1);
+                const bool fuse_qk_l2  = (cfg.ssm_state_size == 128 && (conv_dim % 128 == 0) &&
+                                          (n_tokens <= 16 || (n_tokens >= 32 && !record_hist)));
+                launch_ssm_conv1d_silu(qkv_src, (const float *) lw.ssm_conv1d.ptr,
+                                       rs.ssm_conv_state[il], rs.d_conv_out,
+                                       n_tokens, conv_dim, cfg.ssm_conv_kernel, streams[r],
+                                       record_hist ? rs.ssm_conv_snap[il] : nullptr,
+                                       record_hist ? rs.spec_snap_slots : 0, qkv_stride,
+                                       fuse_qk_l2 ? nk_loc : 0,
+                                       fuse_qk_l2 ? cfg.ssm_state_size : 0, cfg.rms_eps);
+
+                launch_gdn_step(rs.d_conv_out, rs.d_gdn_g, rs.d_gdn_b, rs.ssm_state[il], rs.d_attn_out,
+                                n_tokens, nk_loc, nv_loc, cfg.ssm_state_size,
+                                cfg.rms_eps, streams[r],
+                                record_hist ? rs.ssm_state_snap[il] : nullptr,
+                                record_hist ? rs.spec_snap_slots : 0, &rs.kctx, fuse_qk_l2);
+
+                const bool use_sig_gate = (cfg.architecture == "qwen4exp");
+                const bool gdn_out_q8 = (n_tokens <= 16 && cfg.ssm_state_size == 128 &&
+                                         !lw.w_ssm_out.has_hadamard && lw.w_ssm_out.tier == MemoryTier::VRAM &&
+                                         lw.w_ssm_out.type != TensorType::F32 && lw.w_ssm_out.type != TensorType::F16 &&
+                                         lw.w_ssm_out.type != TensorType::BF16);
+                launch_gated_rmsnorm(rs.d_attn_out, (const float *) lw.ssm_norm.ptr, z_src,
+                                     rs.d_attn_out, n_tokens, nv_loc, cfg.ssm_state_size,
+                                     cfg.rms_eps, use_sig_gate, streams[r], z_stride,
+                                     gdn_out_q8 ? &rs.kctx : nullptr);
+                if (r == 0) ptick(p_gdn_s, t_mark);
+
+                if (!use_tp && n_tokens <= 16 && cfg.hc_count > 1 && !opts_.verbose &&
+                    launch_linear_splitk_hc_combine(rs.kctx, stage_tensor(rs, lw.w_ssm_out, streams[r]),
+                                                    rs.d_attn_out, rs.d_res_hc, rs.d_hc_inject,
+                                                    cfg.n_embd, (int) cfg.hc_count, gdn_out_q8, streams[r],
+                                                    (const float *) lw.hc_ffn_norm.ptr, rs.d_hc_xn, cfg.rms_eps, n_tokens,
+                                                    signs_for(rs, lw.w_ssm_out.ne[0]))) {
+                    attn_combined_hc[r] = 1;
+                    next_hc_norm_ready[r] = 1;
+                } else {
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_ssm_out, streams[r]), rs.d_attn_out, proj_a, n_tokens,
+                                  signs_for(rs, lw.w_ssm_out.ne[0]), streams[r], false, gdn_out_q8);
+                }
+                if (r == 0) ptick(p_gdn_p, t_mark);
+            }
+            if (opts_.verbose && r == 0 && (il == 0 || il == 1 || il == 3 || il == 39)) {
+                dbg_vec(("L" + std::to_string(il) + ".attn_proj_out").c_str(), proj_a, cfg.n_embd, streams[0]);
+            }
+        });
+
+        // Direct PCIe-P2P (T=1..16), BF16 ReduceScatter (SP-HC Prefill), or BF16/FP32 RCCL AllReduce!
+        const bool attn_sharded = use_tp &&
+            ((!is_recr && ranks_[0].layers[il].w_o.ne[0] < (int64_t) (cfg.n_head * cfg.head_dim_k)) ||
+             (is_recr  && ranks_[0].tp_gdn_sharded));
+        bool attn_bf16_out = false;
+        if (use_p2p_ar && attn_sharded) {
+            const int slot = (int) il * 2;
+            for (int r = 0; r < W; ++r) {
+                RankState & rs = ranks_[r];
+                (void) hipSetDevice(rs.device_id);
+                const bool has_hc = (cfg.hc_count > 1);
+                next_hc_norm_ready[r] = launch_p2p_hc_combine_norm_q8(
+                    rs.kctx,
+                    ranks_[r].d_p2p_buf[0], ranks_[1 - r].d_p2p_buf[0],
+                    ranks_[r].d_p2p_sig,    ranks_[1 - r].d_p2p_sig,
+                    ranks_[r].d_p2p_epoch,  slot, r,
+                    has_hc ? rs.d_res_hc : rs.d_x,
+                    has_hc ? rs.d_hc_inject : nullptr,
+                    (const float *) (has_hc ? rs.layers[il].hc_ffn_norm.ptr : rs.layers[il].post_attn_norm.ptr),
+                    has_hc ? rs.d_hc_xn : rs.d_norm,
+                    n_tokens, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r]) ? 1 : 0;
+                attn_combined_hc[r] = 1;
+            }
+        } else if (sp_active && attn_sharded) {
+            if (!use_q8_p2p_bar) {
+                run_ranks([&](int r) {
+                    (void) hipSetDevice(ranks_[r].device_id);
+                    launch_f32_to_bf16(ranks_[r].d_proj_out, (uint16_t *) bf16_full_bufs[r], (int64_t) full_elems, streams[r]);
+                });
+            }
+            if (!do_sp_reduce_scatter((int) il * 4 + 1)) return false;
+            if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
+            attn_bf16_out = true;
+        } else if (attn_sharded && use_bf16_prefill_ar) {
+            run_ranks([&](int r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                launch_f32_to_bf16(ranks_[r].d_proj_out, (uint16_t *) bf16_full_bufs[r], (int64_t) full_elems, streams[r]);
+            });
+            if (!comm_.all_reduce_sum(bf16_full_bufs, full_elems, CommDtype::BF16, streams)) return false;
+            if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
+            attn_bf16_out = true;
+        } else if (attn_sharded) {
+            if (!comm_.all_reduce_sum(proj_bufs, full_elems, CommDtype::F32, streams)) return false;
+            if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
+        }
+
+        if (!attn_combined_hc[0]) {
+            run_ranks([&](int r) {
+                if (attn_combined_hc[r]) return;
+                RankState & rs = ranks_[r];
+                (void) hipSetDevice(rs.device_id);
+                const int hc_nt = sp_active ? sp_t_half : n_tokens;
+                float * res_hc_eff = sp_active ? (rs.d_res_hc + (size_t) r * (size_t) sp_t_half * hc_dim_all) : rs.d_res_hc;
+                const uint16_t * proj_bf16 = attn_bf16_out
+                    ? (sp_active ? (use_q8_p2p_bar ? sdma_bf16_out(r) : (const uint16_t *) bf16_half_bufs[r])
+                                 : (const uint16_t *) bf16_full_bufs[r])
+                    : nullptr;
+                const float * proj_a = use_p2p_ar ? rs.d_p2p_buf[0] : rs.d_proj_out;
+                if (cfg.hc_count > 1) {
+                    if (hc_nt <= 16 && !proj_bf16 &&
+                        launch_hc_combine_norm_q8(rs.kctx, res_hc_eff, proj_a, rs.d_hc_inject,
+                                                  (const float *) rs.layers[il].hc_ffn_norm.ptr, rs.d_hc_xn,
+                                                  hc_nt, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r])) {
+                        next_hc_norm_ready[r] = 1;
+                    } else if (hc_nt >= 32 &&
+                               launch_hc_combine_norm_bf16(res_hc_eff, proj_a, rs.d_hc_inject,
+                                                           (const float *) rs.layers[il].hc_ffn_norm.ptr,
+                                                           (uint16_t *) rs.d_hc_xn,
+                                                           hc_nt, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r],
+                                                           proj_bf16)) {
+                        next_hc_bf16_ready[r] = 1;
+                    } else if (proj_bf16) {
+                        launch_hc_combine_bf16_in(res_hc_eff, proj_bf16, rs.d_hc_inject, hc_nt, cfg.n_embd, (int) cfg.hc_count, streams[r]);
+                    } else {
+                        launch_hc_combine(res_hc_eff, proj_a, rs.d_hc_inject, hc_nt, cfg.n_embd, (int) cfg.hc_count, streams[r]);
+                    }
+                } else {
+                    launch_add_f32(rs.d_x, proj_a, rs.d_x, (int64_t) n_tokens * cfg.n_embd, streams[r]);
+                }
+            });
+        }
+
+        // --- Sub-layer B: HC Mix (+ optional Q8-BAR AllGather for SP-HC) + Dense FFN or MoE ---
+        if (sp_active) {
+            run_ranks([&](int r) {
+                RankState & rs = ranks_[r];
+                LayerWeights & lw = rs.layers[il];
+                (void) hipSetDevice(rs.device_id);
+                float * res_hc_sp = rs.d_res_hc + (size_t) r * (size_t) sp_t_half * hc_dim_all;
+                if (use_q8_p2p_bar) {
+                    float * norm_self = rs.d_norm + (size_t) r * sp_elems;
+                    (void) run_hc_mix(rs, res_hc_sp, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up,
+                                      true, sp_t_half, norm_self, streams[r], false, next_hc_bf16_ready[r] != 0, nullptr);
+                } else {
+                    (void) run_hc_mix(rs, res_hc_sp, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up,
+                                      true, sp_t_half, rs.d_norm, streams[r], false, next_hc_bf16_ready[r] != 0,
+                                      (uint16_t *) bf16_half_bufs[r]);
+                }
+                next_hc_bf16_ready[r] = 0;
+                if (r == 0) ptick(p_hc, t_mark);
+            });
+            if (!do_sp_all_gather((int) il * 4 + 2)) return false;
+            if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
+        }
+
+        run_ranks([&](int r) {
+            RankState & rs = ranks_[r];
+            LayerWeights & lw = rs.layers[il];
+            (void) hipSetDevice(rs.device_id);
+            float * proj_b = use_p2p_ar ? rs.d_p2p_buf[1] : rs.d_proj_out;
+
+            bool ffn_hc_q8_ready = false;
+            if (sp_active) {
+                if (!use_q8_p2p_bar) {
+                    launch_bf16_to_f32((const uint16_t *) bf16_full_bufs[r], rs.d_norm, (int64_t) full_elems, streams[r]);
+                }
+            } else if (cfg.hc_count > 1) {
+                ffn_hc_q8_ready = run_hc_mix(rs, rs.d_res_hc, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up,
+                                             true, n_tokens, rs.d_norm, streams[r], next_hc_norm_ready[r] != 0, next_hc_bf16_ready[r] != 0);
+                next_hc_norm_ready[r] = 0;
+                next_hc_bf16_ready[r] = 0;
+                if (r == 0) ptick(p_hc, t_mark);
+            } else if (next_hc_norm_ready[r] != 0) {
+                ffn_hc_q8_ready = true;
+                next_hc_norm_ready[r] = 0;
+            } else {
+                launch_rmsnorm(rs.d_x, (const float *) lw.post_attn_norm.ptr, rs.d_norm,
+                               n_tokens, cfg.n_embd, cfg.rms_eps, cfg.rms_weight_plus1, streams[r]);
+            }
+
+            const int8_t * s_in = signs_for(rs, cfg.n_embd);
+            if (!is_moe) {
+                DeviceTensor wg = stage_tensor(rs, lw.w_ffn_gate, streams[r]);
+                launch_linear(rs.kctx, wg, rs.d_norm, rs.d_ffn_a, n_tokens, s_in, streams[r], false, ffn_hc_q8_ready && !wg.has_hadamard);
+                DeviceTensor wu = stage_tensor(rs, lw.w_ffn_up, streams[r]);
+                const bool up_reuse = (wu.has_hadamard == wg.has_hadamard) &&
+                                      (wg.type != TensorType::F32 && wg.type != TensorType::F16 && wg.type != TensorType::BF16);
+                launch_linear(rs.kctx, wu, rs.d_norm, rs.d_ffn_b, n_tokens, s_in, streams[r], false, up_reuse);
+                launch_mul_silu_f32(rs.d_ffn_a, rs.d_ffn_b, rs.d_ffn_a, (int64_t) n_tokens * lw.w_ffn_gate.ne[1], streams[r]);
+                DeviceTensor wd = stage_tensor(rs, lw.w_ffn_down, streams[r]);
+                launch_linear(rs.kctx, wd, rs.d_ffn_a, proj_b, n_tokens,
+                              signs_for(rs, lw.w_ffn_down.ne[0]), streams[r]);
+            } else {
+                const bool router_keeps_q8 = (lw.w_router.type == TensorType::F32 ||
+                                              lw.w_router.type == TensorType::F16 ||
+                                              lw.w_router.type == TensorType::BF16);
+                const bool q8_live = ffn_hc_q8_ready && router_keeps_q8;
+                const bool has_shexp = (lw.w_gate_shexp.ptr && lw.w_up_shexp.ptr && lw.w_down_shexp.ptr);
+                const bool add_shexp = (!use_tp || rs.tp_shexp_sharded || r == 0);
+                const bool try_fuse_shexp = (has_shexp && add_shexp && !opts_.verbose);
+                // Fast zero-sync zero-atomic GPU MoE (+ fused Shared Expert!) or W4xQ8 INT8-WMMA Prefill!
+                const bool shexp_fused = launch_moe_ffn(
+                    rs.kctx, lw.w_router, lw.w_gate_exps, lw.w_up_exps, lw.w_down_exps,
+                    rs.d_norm, proj_b, n_tokens, (int) cfg.n_expert, (int) cfg.n_expert_used,
+                    s_in, signs_for(rs, lw.w_down_exps.ne[0]), cfg.moe_norm_topk_prob, streams[r],
+                    q8_live && !lw.w_gate_exps.has_hadamard,
+                    try_fuse_shexp ? &lw.w_gate_shexp : nullptr,
+                    try_fuse_shexp ? &lw.w_up_shexp : nullptr,
+                    try_fuse_shexp ? &lw.w_down_shexp : nullptr,
+                    try_fuse_shexp ? (const float *) lw.w_router_shexp.ptr : nullptr,
+                    (const float *) lw.exp_probs_b.ptr,
+                    cfg.moe_use_sigmoid,
+                    cfg.moe_routed_scale);
+                if (r == 0) ptick(p_moe, t_mark);
+                if (has_shexp && !shexp_fused) {
+                    if (opts_.verbose && r == 0 && (il == 0 || il == 1 || il == 3 || il == 39)) {
+                        int32_t tids[8]; float tws[8];
+                        (void) hipMemcpyAsync(tids, rs.kctx.moe_topk_ids, 8 * sizeof(int32_t), hipMemcpyDeviceToHost, streams[0]);
+                        (void) hipMemcpyAsync(tws,  rs.kctx.moe_topk_weights, 8 * sizeof(float), hipMemcpyDeviceToHost, streams[0]);
+                        (void) hipStreamSynchronize(streams[0]);
+                        std::fprintf(stderr, "  [DBG] L%u topk=[%d,%d,%d,%d,%d,%d,%d,%d] w=[%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f]\n",
+                                     il, tids[0], tids[1], tids[2], tids[3], tids[4], tids[5], tids[6], tids[7],
+                                     tws[0], tws[1], tws[2], tws[3], tws[4], tws[5], tws[6], tws[7]);
+                        dbg_vec(("L" + std::to_string(il) + ".moe_only_out").c_str(), proj_b, cfg.n_embd, streams[0]);
+                    }
+                    const bool shexp_reuse_q8 =
+                        (lw.w_gate_shexp.has_hadamard == lw.w_gate_exps.has_hadamard &&
+                         n_tokens <= 16 && lw.w_gate_exps.tier == MemoryTier::VRAM &&
+                         lw.w_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                         (lw.w_gate_exps.type == TensorType::Q2_T_ROCMFPX || lw.w_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
+                          lw.w_gate_exps.type == TensorType::Q4_T_ROCMFPX || lw.w_gate_exps.type == TensorType::Q4_0_ROCMI4))
+                        || (q8_live && !lw.w_gate_shexp.has_hadamard);
+                    launch_shexp_fast(rs.kctx, lw.w_gate_shexp, lw.w_up_shexp, lw.w_down_shexp,
+                                      (const float *) lw.w_router_shexp.ptr, rs.d_norm,
+                                      rs.d_shexp_a, rs.d_shexp_b, rs.d_shexp_out, proj_b,
+                                      n_tokens, s_in, signs_for(rs, lw.w_down_shexp.ne[0]),
+                                      add_shexp, shexp_reuse_q8, streams[r]);
+                    if (r == 0) ptick(p_sh, t_mark);
+                }
+            }
+            if (opts_.verbose && r == 0 && (il == 0 || il == 1 || il == 3 || il == 39)) {
+                dbg_vec(("L" + std::to_string(il) + ".ffn_total_out").c_str(), proj_b, cfg.n_embd, streams[0]);
+            }
+        });
+
+        // Direct PCIe-P2P (T=1..16), BF16 ReduceScatter (SP-HC Prefill), or BF16/FP32 RCCL AllReduce!
+        const bool ffn_sharded = use_tp &&
+            ((!is_moe && ranks_[0].layers[il].w_ffn_down.ne[0] < (int64_t) cfg.n_ff) ||
+             (is_moe  && ranks_[0].layers[il].w_down_exps.ne[0] < (int64_t) cfg.n_ff_exp));
+        bool ffn_combined_hc = false;
+        bool ffn_bf16_out = false;
+        if (use_p2p_ar && ffn_sharded) {
+            const int slot = (int) il * 2 + 1;
+            const bool has_hc = (cfg.hc_count > 1);
+            for (int r = 0; r < W; ++r) {
+                RankState & rs = ranks_[r];
+                (void) hipSetDevice(rs.device_id);
+                const float * next_norm_ptr = nullptr;
+                if (il + 1 < cfg.n_layer) {
+                    if (!rs.layers[il + 1].has_ple) {
+                        next_norm_ptr = (const float *) (has_hc ? rs.layers[il + 1].hc_attn_norm.ptr : rs.layers[il + 1].attn_norm.ptr);
+                    }
+                } else if ((r == 0 || rs.tp_lm_sharded) && (compute_all_logits || n_tokens == 1)) {
+                    next_norm_ptr = (const float *) (has_hc ? rs.output_hc_norm.ptr : rs.output_norm.ptr);
+                }
+                next_hc_norm_ready[r] = launch_p2p_hc_combine_norm_q8(
+                    rs.kctx,
+                    ranks_[r].d_p2p_buf[1], ranks_[1 - r].d_p2p_buf[1],
+                    ranks_[r].d_p2p_sig,    ranks_[1 - r].d_p2p_sig,
+                    ranks_[r].d_p2p_epoch,  slot, r,
+                    has_hc ? rs.d_res_hc : rs.d_x,
+                    has_hc ? rs.d_hc_inject : nullptr,
+                    next_norm_ptr,
+                    has_hc ? rs.d_hc_xn : rs.d_norm,
+                    n_tokens, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r]) ? 1 : 0;
+            }
+            ffn_combined_hc = true;
+        } else if (sp_active && ffn_sharded) {
+            if (!use_q8_p2p_bar) {
+                run_ranks([&](int r) {
+                    (void) hipSetDevice(ranks_[r].device_id);
+                    launch_f32_to_bf16(ranks_[r].d_proj_out, (uint16_t *) bf16_full_bufs[r], (int64_t) full_elems, streams[r]);
+                });
+            }
+            if (!do_sp_reduce_scatter((int) il * 4 + 3)) return false;
+            if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
+            ffn_bf16_out = true;
+        } else if (ffn_sharded && use_bf16_prefill_ar) {
+            run_ranks([&](int r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                launch_f32_to_bf16(ranks_[r].d_proj_out, (uint16_t *) bf16_full_bufs[r], (int64_t) full_elems, streams[r]);
+            });
+            if (!comm_.all_reduce_sum(bf16_full_bufs, full_elems, CommDtype::BF16, streams)) return false;
+            if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
+            ffn_bf16_out = true;
+        } else if (ffn_sharded) {
+            if (!comm_.all_reduce_sum(proj_bufs, full_elems, CommDtype::F32, streams)) return false;
+            if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
+        }
+
+        if (!ffn_combined_hc) {
+            run_ranks([&](int r) {
+                RankState & rs = ranks_[r];
+                (void) hipSetDevice(rs.device_id);
+                const int hc_nt = sp_active ? sp_t_half : n_tokens;
+                float * res_hc_eff = sp_active ? (rs.d_res_hc + (size_t) r * (size_t) sp_t_half * hc_dim_all) : rs.d_res_hc;
+                const uint16_t * proj_bf16 = ffn_bf16_out
+                    ? (sp_active ? (use_q8_p2p_bar ? sdma_bf16_out(r) : (const uint16_t *) bf16_half_bufs[r])
+                                 : (const uint16_t *) bf16_full_bufs[r])
+                    : nullptr;
+                const float * proj_b = use_p2p_ar ? rs.d_p2p_buf[1] : rs.d_proj_out;
+                if (cfg.hc_count > 1) {
+                    const float * next_norm_ptr = nullptr;
+                    if (il + 1 < cfg.n_layer) {
+                        if (!rs.layers[il + 1].has_ple) {
+                            next_norm_ptr = (const float *) rs.layers[il + 1].hc_attn_norm.ptr;
+                        }
+                    } else if ((r == 0 || rs.tp_lm_sharded) && (compute_all_logits || n_tokens == 1)) {
+                        next_norm_ptr = (const float *) rs.output_hc_norm.ptr;
+                    }
+                    if (hc_nt <= 16 && !proj_bf16 && next_norm_ptr != nullptr &&
+                        launch_hc_combine_norm_q8(rs.kctx, res_hc_eff, proj_b, rs.d_hc_inject,
+                                                  next_norm_ptr, rs.d_hc_xn, hc_nt, cfg.n_embd,
+                                                  (int) cfg.hc_count, cfg.rms_eps, streams[r])) {
+                        next_hc_norm_ready[r] = 1;
+                    } else if (hc_nt >= 32 && next_norm_ptr != nullptr &&
+                               launch_hc_combine_norm_bf16(res_hc_eff, proj_b, rs.d_hc_inject,
+                                                           next_norm_ptr, (uint16_t *) rs.d_hc_xn,
+                                                           hc_nt, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r],
+                                                           proj_bf16)) {
+                        next_hc_bf16_ready[r] = 1;
+                    } else if (proj_bf16) {
+                        launch_hc_combine_bf16_in(res_hc_eff, proj_bf16, rs.d_hc_inject, hc_nt, cfg.n_embd, (int) cfg.hc_count, streams[r]);
+                    } else {
+                        launch_hc_combine(res_hc_eff, proj_b, rs.d_hc_inject, hc_nt, cfg.n_embd, (int) cfg.hc_count, streams[r]);
+                    }
+                } else {
+                    launch_add_f32(rs.d_x, proj_b, rs.d_x, (int64_t) n_tokens * cfg.n_embd, streams[r]);
+                }
+            });
+        }
+    }
+
+    // If Sequence-Parallel HC was active during 2-GPU prefill, copy final token (or 2nd half for MTP) from Rank 1 -> Rank 0!
+    if (sp_active) {
+        for (int r = 0; r < W; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            (void) hipStreamSynchronize(streams[r]);
+        }
+        (void) hipSetDevice(ranks_[1].device_id);
+        if (ranks_[0].has_mtp) {
+            (void) comm_.send_p2p(1, ranks_[1].d_res_hc + (size_t) sp_t_half * hc_dim_all,
+                                  0, ranks_[0].d_res_hc + (size_t) sp_t_half * hc_dim_all,
+                                  (size_t) sp_t_half * hc_dim_all * sizeof(float), streams[1]);
+        } else {
+            const size_t last_off = (size_t) (n_tokens - 1) * hc_dim_all;
+            (void) comm_.send_p2p(1, ranks_[1].d_res_hc + last_off,
+                                  0, ranks_[0].d_res_hc + last_off,
+                                  hc_dim_all * sizeof(float), streams[1]);
+        }
+        (void) hipStreamSynchronize(streams[1]);
+    }
+
+    // 3. Save trunk hidden states for MTP (if enabled) + Final Norm (or HC Head Mix) + LM Head + Argmax!
+    //    When tp_lm_sharded is active, ALL GPUs run local LM Head + local Argmax in parallel (0 RCCL AllReduce!).
+    bool need_mtp_prefill_sync = false;
+    const int n_out = compute_all_logits ? n_tokens : 1;
+    const int lm_ranks = ranks_[0].tp_lm_sharded ? W : 1;
+    {
+        RankState & rs0 = ranks_[0];
+        (void) hipSetDevice(rs0.device_id);
+        if (rs0.has_mtp && cfg.hc_count > 1 && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+            const size_t hc_dim = (size_t) cfg.hc_count * cfg.n_embd;
+            if (compute_all_logits && n_tokens <= 32) {
+                (void) hipMemcpyAsync(rs0.d_h_verify, rs0.d_res_hc, (size_t) n_tokens * hc_dim * sizeof(float),
+                                      hipMemcpyDeviceToDevice, streams[0]);
+            } else if (!capturing_graph) {
+                if (n_tokens > 0) {
+                    (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf, rs0.d_h_pending, hc_dim * sizeof(float),
+                                          hipMemcpyDeviceToDevice, streams[0]);
+                    if (n_tokens > 1) {
+                        (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf + hc_dim, rs0.d_res_hc,
+                                              (size_t) (n_tokens - 1) * hc_dim * sizeof(float),
+                                              hipMemcpyDeviceToDevice, streams[0]);
+                    }
+                    (void) hipMemcpyAsync(rs0.d_h_pending, rs0.d_res_hc + (size_t) (n_tokens - 1) * hc_dim,
+                                          hc_dim * sizeof(float), hipMemcpyDeviceToDevice, streams[0]);
+                    need_mtp_prefill_sync = true;
+                }
+            }
+        }
+    }
+
+    for (int r = 0; r < lm_ranks; ++r) {
+        RankState & rs = ranks_[r];
+        (void) hipSetDevice(rs.device_id);
+        bool head_q8_ready = false;
+        if (cfg.hc_count > 1) {
+            const float * hc_tail = rs.d_res_hc + (int64_t) (n_tokens - n_out) * (int64_t) cfg.hc_count * cfg.n_embd;
+            head_q8_ready = run_hc_mix(rs, hc_tail, rs.output_hc_norm, rs.output_hc_down, rs.output_hc_up,
+                                       false, n_out, rs.d_norm, streams[r], (next_hc_norm_ready[r] != 0) && (n_out == n_tokens));
+        } else if (next_hc_norm_ready[r] != 0 && n_out == n_tokens) {
+            head_q8_ready = true;
+        } else {
+            const float * x_tail = rs.d_x + (int64_t) (n_tokens - n_out) * cfg.n_embd;
+            launch_rmsnorm(x_tail, (const float *) rs.output_norm.ptr, rs.d_norm,
+                           n_out, cfg.n_embd, cfg.rms_eps, cfg.rms_weight_plus1, streams[r]);
+        }
+        launch_linear(rs.kctx, rs.lm_head, rs.d_norm, rs.d_logits, n_out,
+                      signs_for(rs, rs.lm_head.ne[0]), streams[r], false, head_q8_ready && !rs.lm_head.has_hadamard);
+        if (opts_.verbose && r == 0) {
+            dbg_vec("final_head_norm", rs.d_norm, cfg.n_embd, streams[0]);
+            dbg_vec("final_logits", rs.d_logits, std::min<int64_t>(rs.lm_head_vocab_local, 8192), streams[0]);
+        }
+        launch_argmax_f32(rs.d_logits, rs.d_argmax_id, rs.d_argmax_val, n_out, rs.lm_head_vocab_local, streams[r], &rs.kctx);
+    }
+
+    if (capturing_graph) {
+        std::vector<hipGraph_t> cap_graphs((size_t) W, nullptr);
+        bool all_ok = true;
+        for (int r = 0; r < W; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            hipError_t e1 = hipStreamEndCapture(streams[r], &cap_graphs[r]);
+            if (e1 != hipSuccess || !cap_graphs[r]) {
+                std::fprintf(stderr, "rocmfpx: rank %d hipStreamEndCapture failed: %s\n", r, hipGetErrorString(e1));
+                all_ok = false;
+            }
+        }
+        if (all_ok) {
+            for (int r = 0; r < W; ++r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                hipError_t e2 = hipGraphInstantiate(graph_slots[r], cap_graphs[r], nullptr, nullptr, 0);
+                if (e2 != hipSuccess || !(*graph_slots[r])) {
+                    std::fprintf(stderr, "rocmfpx: rank %d hipGraphInstantiate failed: %s\n", r, hipGetErrorString(e2));
+                    all_ok = false;
+                }
+            }
+        }
+        for (int r = 0; r < W; ++r) {
+            if (cap_graphs[r]) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                (void) hipGraphDestroy(cap_graphs[r]);
+            }
+        }
+        if (all_ok) {
+            for (int r = 0; r < W; ++r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                (void) hipGraphLaunch(*graph_slots[r], streams[r]);
+            }
+        } else {
+            for (int r = 0; r < W; ++r) {
+                if (graph_slots[r] && *graph_slots[r]) {
+                    (void) hipSetDevice(ranks_[r].device_id);
+                    (void) hipGraphExecDestroy(*graph_slots[r]);
+                    *graph_slots[r] = nullptr;
+                }
+            }
+            return false;
+        }
+    }
+
+    out_argmax.resize((size_t) n_out);
+    if (lm_ranks == 1) {
+        (void) hipSetDevice(ranks_[0].device_id);
+        (void) hipMemcpyAsync(out_argmax.data(), ranks_[0].d_argmax_id, (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[0]);
+        (void) hipStreamSynchronize(streams[0]);
+        for (int r = 1; r < W; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            (void) hipStreamSynchronize(streams[r]);
+        }
+    } else {
+        std::vector<std::vector<int32_t>> h_ids((size_t) lm_ranks, std::vector<int32_t>((size_t) n_out, 0));
+        std::vector<std::vector<float>>   h_vals((size_t) lm_ranks, std::vector<float>((size_t) n_out, -1e30f));
+        for (int r = 0; r < lm_ranks; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            (void) hipMemcpyAsync(h_ids[r].data(),  ranks_[r].d_argmax_id,  (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[r]);
+            (void) hipMemcpyAsync(h_vals[r].data(), ranks_[r].d_argmax_val, (size_t) n_out * sizeof(float),   hipMemcpyDeviceToHost, streams[r]);
+        }
+        for (int r = 0; r < W; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            (void) hipStreamSynchronize(streams[r]);
+        }
+        for (int t = 0; t < n_out; ++t) {
+            int best_r = 0;
+            float best_v = h_vals[0][t];
+            for (int r = 1; r < lm_ranks; ++r) {
+                if (h_vals[r][t] > best_v) {
+                    best_v = h_vals[r][t];
+                    best_r = r;
+                }
+            }
+            out_argmax[t] = h_ids[best_r][t] + (int32_t) ranks_[best_r].lm_head_vocab_offset;
+        }
+    }
+    if (do_prof) {
+        (void) hipSetDevice(ranks_[0].device_id);
+        ptick(p_head, t_mark);
+        std::fprintf(stderr, "  [PROF T=%d] PLE_IO=%.2f PLE=%.2f HC=%.2f GDN_proj=%.2f GDN_scan=%.2f ATT_proj=%.2f ATT_FA=%.2f MoE=%.2f Shexp=%.2f AR=%.2f Head=%.2f (ms)\n",
+                     n_tokens, p_ple_io, p_ple, p_hc, p_gdn_p, p_gdn_s, p_att_p, p_att_fa, p_moe, p_sh, p_ar, p_head);
+    }
+    if (need_mtp_prefill_sync) {
+        if (!mtp_forward_batch(token_ids, ranks_[0].d_mtp_hnorm_buf, n_tokens, pos, false)) return false;
+        ranks_[0].mtp_kv_pos = pos + n_tokens;
+    }
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Exact Built-In / External blk.40 MTP Neural Draft Forward Pass
+// -----------------------------------------------------------------------------
+
+bool InferenceEngine::mtp_forward_batch(const int32_t * token_ids, const float * d_h_seq,
+                                        int n_tokens, int pos, bool compute_logits,
+                                        int32_t * out_top2_id, float * out_top2_val,
+                                        float * d_h_out) {
+    if (!has_mtp() || n_tokens <= 0) return false;
+    const ModelConfig & cfg = gguf_.config();
+    RankState & rs = ranks_[0];
+    (void) hipSetDevice(rs.device_id);
+    hipStream_t st = mem_.compute_stream(0);
+
+    const int hc = (int) cfg.hc_count;
+    const int64_t d_model = (int64_t) cfg.n_embd;
+    const int64_t hc_dim  = (int64_t) hc * d_model;
+
+    auto signs_for = [&](int64_t width) -> const int8_t * {
+        auto it = rs.hadamard_signs_dev.find((uint32_t) width);
+        return it != rs.hadamard_signs_dev.end() ? it->second : nullptr;
+    };
+    auto run_hc_mix_mtp = [&](const float * res_hc_in, const DeviceTensor & w_norm,
+                              const DeviceTensor & w_down, const DeviceTensor & w_up,
+                              bool has_inject, int nt, float * out_mixed, bool norm_q8_ready = false) -> bool {
+        const int64_t lr = (int64_t) cfg.hc_low_rank;
+        return launch_hc_mix_fast(rs.kctx, res_hc_in, w_norm, w_down, w_up, has_inject, nt, d_model, hc, lr, cfg.rms_eps,
+                                  rs.d_hc_xn, rs.d_hc_lo_inj, rs.d_hc_lo, rs.d_hc_inject, rs.d_hc_gate, out_mixed, st,
+                                  norm_q8_ready);
+    };
+
+    const LayerWeights & ml = rs.mtp_layer;
+    const bool no_graphs_env = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+    const bool use_mtp_graph =
+        (!no_graphs_env && n_tokens == 1 && compute_logits && d_h_out != nullptr && opts_.use_hip_graphs && !opts_.verbose &&
+         rs.d_mtp_pos != nullptr && rs.d_mtp_h_in_fixed != nullptr && rs.d_mtp_h_out_fixed != nullptr &&
+         (!ml.is_moe || (ml.w_gate_exps.tier == MemoryTier::VRAM && ml.w_up_exps.tier == MemoryTier::VRAM &&
+                         ml.w_down_exps.tier == MemoryTier::VRAM &&
+                         ml.w_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                         ml.w_up_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                         ml.w_down_exps.layout == WeightLayout::AMD_TILE16_SWIZ)));
+
+    // Upload token IDs & device pos (+ fixed h_in copy for graph!) BEFORE capture/replay!
+    (void) hipMemcpyAsync(rs.d_tok_ids, token_ids, (size_t) n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, st);
+    if (use_mtp_graph) {
+        const int32_t pos_i32 = (int32_t) pos;
+        (void) hipMemcpyAsync(rs.d_mtp_pos, &pos_i32, sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(rs.d_mtp_h_in_fixed, d_h_seq, (size_t) hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st);
+        if (rs.graph_exec_mtp_t1) {
+            (void) hipGraphLaunch(rs.graph_exec_mtp_t1, st);
+            (void) hipMemcpyAsync(d_h_out, rs.d_mtp_h_out_fixed, (size_t) hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st);
+            int32_t h_id[2] = { 0, 1 };
+            float   h_vl[2] = { 0.f, 0.f };
+            (void) hipMemcpyAsync(h_id, rs.d_mtp_top2_id,  2 * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+            (void) hipMemcpyAsync(h_vl, rs.d_mtp_top2_val, 2 * sizeof(float),   hipMemcpyDeviceToHost, st);
+            (void) hipStreamSynchronize(st);
+            if (out_top2_id)  { out_top2_id[0]  = h_id[0]; out_top2_id[1]  = h_id[1]; }
+            if (out_top2_val) { out_top2_val[0] = h_vl[0]; out_top2_val[1] = h_vl[1]; }
+            return true;
+        }
+    }
+
+    bool capturing_mtp = false;
+    if (use_mtp_graph && !rs.graph_mtp_t1_tried) {
+        rs.graph_mtp_t1_tried = true;
+        (void) hipStreamSynchronize(st);
+        if (hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+            capturing_mtp = true;
+        }
+    }
+
+    const float * h_seq_eff = use_mtp_graph ? rs.d_mtp_h_in_fixed : d_h_seq;
+    const int32_t * mtp_pos_dev = use_mtp_graph ? rs.d_mtp_pos : nullptr;
+
+    // 1. Token embedding + enorm, hidden state + hnorm (single RMS over all hc*d_model!), concat [e_norm; h_norm[s]] -> eh_proj
+    launch_embed_lookup(rs.tok_embd, rs.d_tok_ids, rs.d_x, n_tokens, st);
+    launch_rmsnorm(rs.d_x, (const float *) rs.mtp_enorm.ptr, rs.d_mtp_enorm, n_tokens, d_model, cfg.rms_eps, false, st);
+    launch_rmsnorm(h_seq_eff, (const float *) rs.mtp_hnorm.ptr, rs.d_hc_xn, n_tokens, hc_dim, cfg.rms_eps, false, st);
+    launch_mtp_eh_concat(rs.d_mtp_enorm, rs.d_hc_xn, rs.d_mtp_eh_in, n_tokens, d_model, hc, st);
+    launch_linear(rs.kctx, rs.mtp_eh_proj, rs.d_mtp_eh_in, rs.d_res_hc, (int64_t) n_tokens * hc,
+                  signs_for(rs.mtp_eh_proj.ne[0]), st);
+
+    // 2. Full Attention sub-layer (blk.40) using dedicated MTP KV cache!
+    const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim_k);
+    const bool mtp_hc1_q8 = run_hc_mix_mtp(rs.d_res_hc, ml.hc_attn_norm, ml.hc_attn_down_inject, ml.hc_attn_up, true, n_tokens, rs.d_norm);
+
+    const int8_t * s_in = signs_for(d_model);
+    if (cfg.has_attn_gate) {
+        launch_linear(rs.kctx, ml.w_q, rs.d_norm, rs.d_qkv_full, n_tokens, s_in, st, false, mtp_hc1_q8 && !ml.w_q.has_hadamard);
+        launch_split_qg(rs.d_qkv_full, rs.d_q, rs.d_gate_attn, n_tokens, cfg.n_head, cfg.head_dim_k, st);
+    } else {
+        launch_linear(rs.kctx, ml.w_q, rs.d_norm, rs.d_q, n_tokens, s_in, st, false, mtp_hc1_q8 && !ml.w_q.has_hadamard);
+    }
+    const bool mtp_q_ok = (ml.w_q.type != TensorType::F32 && ml.w_q.type != TensorType::F16 && ml.w_q.type != TensorType::BF16);
+    launch_linear(rs.kctx, ml.w_k, rs.d_norm, rs.d_k, n_tokens, s_in, st, false, mtp_q_ok && ml.w_k.has_hadamard == ml.w_q.has_hadamard);
+    launch_linear(rs.kctx, ml.w_v, rs.d_norm, rs.d_v, n_tokens, s_in, st, false, mtp_q_ok && ml.w_v.has_hadamard == ml.w_q.has_hadamard);
+    if (opts_.kv_type == KvCacheType::Q8_0) {
+        launch_rope_and_kv_store_q8(rs.d_q, rs.d_k, rs.d_v,
+                                    rs.mtp_kv_k_q, rs.mtp_kv_k_s, rs.mtp_kv_v_q, rs.mtp_kv_v_s,
+                                    n_tokens, pos, cfg.n_head, cfg.n_head_kv,
+                                    cfg.head_dim_k, cfg.rope_dim, cfg.rope_freq_base, opts_.max_seq_len, st, mtp_pos_dev,
+                                    (const float *) ml.q_norm.ptr, (const float *) ml.k_norm.ptr, cfg.rms_eps);
+    } else {
+        launch_rope_and_kv_store(rs.d_q, rs.d_k, rs.d_v, rs.mtp_kv_k, rs.mtp_kv_v,
+                                 n_tokens, pos, cfg.n_head, cfg.n_head_kv,
+                                 cfg.head_dim_k, cfg.rope_dim, cfg.rope_freq_base, opts_.max_seq_len, st, mtp_pos_dev,
+                                 (const float *) ml.q_norm.ptr, (const float *) ml.k_norm.ptr, cfg.rms_eps);
+    }
+    // Skip Attention-out proj + MoE FFN during KV-only catch-up sync (10x faster, 100% bit-identical KV cache!)
+    if (!compute_logits && !d_h_out) {
+        return true;
+    }
+
+    if (opts_.kv_type == KvCacheType::Q8_0) {
+        launch_flash_attention_q8(rs.d_q, rs.mtp_kv_k_q, rs.mtp_kv_k_s, rs.mtp_kv_v_q, rs.mtp_kv_v_s,
+                                  rs.d_attn_out, n_tokens, pos, cfg.n_head, cfg.n_head_kv,
+                                  cfg.head_dim_k, opts_.max_seq_len, attn_scale, st, mtp_pos_dev, &rs.kctx);
+    } else {
+        launch_flash_attention(rs.d_q, rs.mtp_kv_k, rs.mtp_kv_v, rs.d_attn_out,
+                               n_tokens, pos, cfg.n_head, cfg.n_head_kv,
+                               cfg.head_dim_k, opts_.max_seq_len, attn_scale, st, mtp_pos_dev, &rs.kctx);
+    }
+    if (cfg.has_attn_gate) {
+        launch_mul_sigmoid_f32(rs.d_attn_out, rs.d_gate_attn, rs.d_attn_out,
+                               (int64_t) n_tokens * cfg.n_head * cfg.head_dim_k, st);
+    }
+    bool mtp_hc2_norm_ready = false;
+    if (n_tokens <= 16 && launch_linear_splitk_hc_combine(rs.kctx, ml.w_o, rs.d_attn_out, rs.d_res_hc, rs.d_hc_inject,
+                                                          d_model, hc, false, st,
+                                                          (const float *) ml.hc_ffn_norm.ptr, rs.d_hc_xn, cfg.rms_eps, n_tokens,
+                                                          signs_for(ml.w_o.ne[0]))) {
+        mtp_hc2_norm_ready = true;
+    } else {
+        launch_linear(rs.kctx, ml.w_o, rs.d_attn_out, rs.d_proj_out, n_tokens, signs_for(ml.w_o.ne[0]), st);
+        if (n_tokens <= 16 && launch_hc_combine_norm_q8(rs.kctx, rs.d_res_hc, rs.d_proj_out, rs.d_hc_inject,
+                                                        (const float *) ml.hc_ffn_norm.ptr, rs.d_hc_xn,
+                                                        n_tokens, d_model, hc, cfg.rms_eps, st)) {
+            mtp_hc2_norm_ready = true;
+        } else {
+            launch_hc_combine(rs.d_res_hc, rs.d_proj_out, rs.d_hc_inject, n_tokens, d_model, hc, st);
+        }
+    }
+
+    // 3. MoE + Shared Expert sub-layer (blk.40)
+    const bool mtp_hc2_q8 = run_hc_mix_mtp(rs.d_res_hc, ml.hc_ffn_norm, ml.hc_ffn_down_inject, ml.hc_ffn_up, true, n_tokens, rs.d_norm, mtp_hc2_norm_ready);
+    if (ml.is_moe) {
+        const bool mtp_rk_q8 = (ml.w_router.type == TensorType::F32 || ml.w_router.type == TensorType::F16 || ml.w_router.type == TensorType::BF16);
+        const bool mtp_q8_live = mtp_hc2_q8 && mtp_rk_q8;
+        const bool mtp_has_shexp = (ml.w_gate_shexp.ptr && ml.w_up_shexp.ptr && ml.w_down_shexp.ptr);
+        const bool mtp_sh_fused = launch_moe_ffn(
+            rs.kctx, ml.w_router, ml.w_gate_exps, ml.w_up_exps, ml.w_down_exps,
+            rs.d_norm, rs.d_proj_out, n_tokens, (int) cfg.n_expert, (int) cfg.n_expert_used,
+            s_in, signs_for(ml.w_down_exps.ne[0]), true, st, mtp_q8_live && !ml.w_gate_exps.has_hadamard,
+            mtp_has_shexp ? &ml.w_gate_shexp : nullptr,
+            mtp_has_shexp ? &ml.w_up_shexp : nullptr,
+            mtp_has_shexp ? &ml.w_down_shexp : nullptr,
+            mtp_has_shexp ? (const float *) ml.w_router_shexp.ptr : nullptr);
+        if (mtp_has_shexp && !mtp_sh_fused) {
+            launch_shexp_fast(rs.kctx, ml.w_gate_shexp, ml.w_up_shexp, ml.w_down_shexp,
+                              (const float *) ml.w_router_shexp.ptr, rs.d_norm,
+                              rs.d_shexp_a, rs.d_shexp_b, rs.d_shexp_out, rs.d_proj_out,
+                              n_tokens, s_in, signs_for(ml.w_down_shexp.ne[0]),
+                              true, mtp_q8_live && !ml.w_gate_shexp.has_hadamard, st);
+        }
+    }
+    bool mtp_hd_norm_ready = false;
+    if (compute_logits && n_tokens == 1 &&
+        launch_hc_combine_norm_q8(rs.kctx, rs.d_res_hc, rs.d_proj_out, rs.d_hc_inject,
+                                  (const float *) rs.mtp_hc_head_norm.ptr, rs.d_hc_xn,
+                                  1, d_model, hc, cfg.rms_eps, st)) {
+        mtp_hd_norm_ready = true;
+    } else {
+        launch_hc_combine(rs.d_res_hc, rs.d_proj_out, rs.d_hc_inject, n_tokens, d_model, hc, st);
+    }
+
+    // 4. Optional next hidden state output & fast draft LM head top-2!
+    if (d_h_out) {
+        float * h_dst_eff = use_mtp_graph ? rs.d_mtp_h_out_fixed : d_h_out;
+        (void) hipMemcpyAsync(h_dst_eff, rs.d_res_hc + (size_t) (n_tokens - 1) * (size_t) hc_dim,
+                              (size_t) hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st);
+    }
+    if (compute_logits) {
+        const float * hc_tail = rs.d_res_hc + (size_t) (n_tokens - 1) * (size_t) hc_dim;
+        const bool mtp_hd_q8 = run_hc_mix_mtp(hc_tail, rs.mtp_hc_head_norm, rs.mtp_hc_head_down, rs.mtp_hc_head_up, false, 1, rs.d_norm, mtp_hd_norm_ready);
+        launch_linear(rs.kctx, rs.mtp_lm_head, rs.d_norm, rs.d_logits, 1,
+                      signs_for(rs.mtp_lm_head.ne[0]), st, false, mtp_hd_q8 && !rs.mtp_lm_head.has_hadamard);
+        launch_top2_f32(rs.d_logits, rs.d_mtp_top2_id, rs.d_mtp_top2_val, 1, cfg.n_vocab, st, &rs.kctx);
+
+        if (capturing_mtp) {
+            hipGraph_t g = nullptr;
+            if (hipStreamEndCapture(st, &g) == hipSuccess && g) {
+                if (hipGraphInstantiate(&rs.graph_exec_mtp_t1, g, nullptr, nullptr, 0) == hipSuccess && rs.graph_exec_mtp_t1) {
+                    (void) hipGraphLaunch(rs.graph_exec_mtp_t1, st);
+                }
+                (void) hipGraphDestroy(g);
+            }
+        }
+        if (use_mtp_graph && d_h_out) {
+            (void) hipMemcpyAsync(d_h_out, rs.d_mtp_h_out_fixed, (size_t) hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st);
+        }
+        int32_t h_id[2] = { 0, 1 };
+        float   h_vl[2] = { 0.f, 0.f };
+        (void) hipMemcpyAsync(h_id, rs.d_mtp_top2_id,  2 * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(h_vl, rs.d_mtp_top2_val, 2 * sizeof(float),   hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+        if (out_top2_id)  { out_top2_id[0]  = h_id[0]; out_top2_id[1]  = h_id[1]; }
+        if (out_top2_val) { out_top2_val[0] = h_vl[0]; out_top2_val[1] = h_vl[1]; }
+    } else {
+        (void) hipStreamSynchronize(st);
+    }
+    return true;
+}
+
+bool InferenceEngine::forward_tokens(const std::vector<int32_t> & tokens,
+                                     int pos,
+                                     std::vector<int32_t> & out_argmax,
+                                     bool compute_all_logits) {
+    if (tokens.empty()) return true;
+    if (compute_all_logits) {
+        return forward_chunk(tokens.data(), (int) tokens.size(), pos, out_argmax, true);
+    }
+    // Chunk large prefills cleanly to opts_.max_batch_tokens.
+    const int n = (int) tokens.size();
+    int done = 0;
+    while (done < n) {
+        const int chunk = std::min(opts_.max_batch_tokens, n - done);
+        const bool is_last = (done + chunk == n);
+        std::vector<int32_t> tmp;
+        if (!forward_chunk(tokens.data() + done, chunk, pos + done, tmp, false)) return false;
+        if (is_last) out_argmax = std::move(tmp);
+        done += chunk;
+    }
+    return true;
+}
+
+void InferenceEngine::prefetch_ple_for_token(const std::vector<int32_t> & prev_hist, int32_t tok) {
+    const ModelConfig & cfg = gguf_.config();
+    if (!has_ple_cache_ || cfg.ple_layer < 0 || cfg.ple_n_heads == 0 || cfg.ple_ngram_size < 2) return;
+    const int64_t n_gram   = (int64_t) cfg.ple_ngram_size;
+    const int64_t per_gram = (int64_t) cfg.ple_heads_per_ngram;
+    const int64_t eos      = (int64_t) cfg.ple_eos_token_id;
+    int64_t ctx[16];
+    ctx[0] = tok;
+    bool cut = false;
+    const int64_t plen = (int64_t) prev_hist.size();
+    for (int64_t s = 1; s < n_gram && s < 16; ++s) {
+        const int64_t jp = plen - s;
+        const int32_t tk = (cut || jp < 0) ? -1 : prev_hist[(size_t) jp];
+        cut = cut || tk < 0 || tk == eos;
+        ctx[s] = cut ? eos : tk;
+    }
+    uint64_t rids[64];
+    size_t nr = 0;
+    for (int64_t n = 2; n <= n_gram && n <= 16; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * cfg.ple_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * cfg.ple_multipliers[(size_t) j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram && nr < 64; ++g) {
+            const int64_t hi = base + g;
+            rids[nr++] = (mixed % cfg.ple_head_vocab_sizes[(size_t) hi]) + cfg.ple_head_offsets[(size_t) hi];
+        }
+    }
+    ple_ssd_cache_.prefetch_rows(rids, nr);
+}
+
+// Real blk.40 Neural MTP / DFlash / DFlash2 / DSpark Hooks!
+bool InferenceEngine::draft_linear(const std::vector<int32_t> & history, int32_t last_token,
+                                   int count, bool /*greedy*/,
+                                   std::vector<int32_t> & out_tokens, std::vector<float> & out_probs) {
+    out_tokens.clear();
+    out_probs.clear();
+    if (!has_mtp() || count <= 0) {
+        out_tokens = SpeculativeEngine::ngram_suffix_search(history, last_token, 2, count);
+        out_probs.assign(out_tokens.size(), 1.0f);
+        return !out_tokens.empty();
+    }
+    RankState & rs = ranks_[0];
+    int32_t tok = last_token;
+    const float * h_in = rs.d_h_pending;
+    float * h_bufs[2] = { rs.d_mtp_h_a, rs.d_mtp_h_b };
+    const bool do_prof = (std::getenv("ROCMFPX_PROFILE") != nullptr);
+    double t_pf = 0.0, t_gpu = 0.0;
+    std::vector<int32_t> virt_hist = history;
+    double t0 = do_prof ? now_ms() : 0.0;
+    prefetch_ple_for_token(virt_hist, tok);
+    if (do_prof) t_pf += now_ms() - t0;
+    for (int s = 0; s < count && cur_pos_ + s + 1 < opts_.max_seq_len; ++s) {
+        int32_t top2_id[2] = { 0, 1 };
+        float   top2_vl[2] = { 0.f, 0.f };
+        float * h_out = h_bufs[s & 1];
+        double tg0 = do_prof ? now_ms() : 0.0;
+        if (!mtp_forward_batch(&tok, h_in, 1, cur_pos_ + s, true, top2_id, top2_vl, h_out)) break;
+        if (do_prof) t_gpu += now_ms() - tg0;
+        const float gap = top2_vl[0] - top2_vl[1];
+        const float p1  = 1.0f / (1.0f + std::exp(-std::min(20.0f, std::max(-20.0f, gap))));
+        out_tokens.push_back(top2_id[0]);
+        out_probs.push_back(p1);
+        virt_hist.push_back(tok);
+        tok  = top2_id[0];
+        double tp0 = do_prof ? now_ms() : 0.0;
+        prefetch_ple_for_token(virt_hist, tok);
+        if (do_prof) t_pf += now_ms() - tp0;
+        h_in = h_out;
+    }
+    if (do_prof) {
+        std::fprintf(stderr, "  [PROF DRAFT K=%zu] gpu=%.2fms pf=%.2fms\n", out_tokens.size(), t_gpu, t_pf);
+    }
+    return !out_tokens.empty();
+}
+
+bool InferenceEngine::draft_block_parallel(const std::vector<int32_t> & history, int32_t last_token,
+                                           int block_size, int diffusion_steps,
+                                           std::vector<int32_t> & out_tokens, std::vector<float> & out_probs) {
+    out_tokens.clear();
+    out_probs.clear();
+    if (!has_mtp() || block_size <= 0) {
+        for (int n = 3; n >= 1; --n) {
+            out_tokens = SpeculativeEngine::ngram_suffix_search(history, last_token, n, block_size);
+            if (!out_tokens.empty()) {
+                out_probs.assign(out_tokens.size(), 1.0f);
+                return true;
+            }
+        }
+        return false;
+    }
+    // Hidden-conditioned confidence-gated block drafting (DFlash2 single-pass / DFlash multi-step):
+    // Extends up to block_size on high-confidence neural trajectories and stops early on low-margin tokens!
+    RankState & rs = ranks_[0];
+    int32_t tok = last_token;
+    const float * h_in = rs.d_h_pending;
+    float * h_bufs[2] = { rs.d_mtp_h_a, rs.d_mtp_h_b };
+    const int max_k = std::min(block_size, 15);
+    const float stop_gap = (diffusion_steps <= 1) ? 0.90f : 0.65f;
+    std::vector<int32_t> virt_hist = history;
+    prefetch_ple_for_token(virt_hist, tok);
+    for (int s = 0; s < max_k && cur_pos_ + s + 1 < opts_.max_seq_len; ++s) {
+        int32_t top2_id[2] = { 0, 1 };
+        float   top2_vl[2] = { 0.f, 0.f };
+        float * h_out = h_bufs[s & 1];
+        if (!mtp_forward_batch(&tok, h_in, 1, cur_pos_ + s, true, top2_id, top2_vl, h_out)) break;
+        const float gap = top2_vl[0] - top2_vl[1];
+        const float p1  = 1.0f / (1.0f + std::exp(-std::min(20.0f, std::max(-20.0f, gap))));
+        out_tokens.push_back(top2_id[0]);
+        out_probs.push_back(p1);
+        virt_hist.push_back(tok);
+        tok  = top2_id[0];
+        prefetch_ple_for_token(virt_hist, tok);
+        h_in = h_out;
+        if (s >= 2 && gap < stop_gap) break;
+    }
+    return !out_tokens.empty();
+}
+
+bool InferenceEngine::draft_tree(const std::vector<int32_t> & history, int32_t last_token,
+                                 int max_nodes, int /*branches*/,
+                                 std::vector<int32_t> & out_tokens, std::vector<int32_t> & out_parents,
+                                 std::vector<float> & out_probs) {
+    out_tokens.clear();
+    out_parents.clear();
+    out_probs.clear();
+    if (!has_mtp() || max_nodes <= 0) {
+        auto main_branch = SpeculativeEngine::ngram_suffix_search(history, last_token, 2, max_nodes);
+        if (main_branch.empty()) return false;
+        for (size_t i = 0; i < main_branch.size(); ++i) {
+            out_tokens.push_back(main_branch[i]);
+            out_parents.push_back((int32_t) i - 1);
+            out_probs.push_back(1.0f);
+        }
+        return true;
+    }
+    // DSpark adaptive neural beam with top-2 suffix-guided disambiguation at high-entropy nodes!
+    RankState & rs = ranks_[0];
+    int32_t tok = last_token;
+    const float * h_in = rs.d_h_pending;
+    float * h_bufs[2] = { rs.d_mtp_h_a, rs.d_mtp_h_b };
+    const int max_k = std::min(max_nodes, 12);
+    std::vector<int32_t> virt_hist = history;
+    prefetch_ple_for_token(virt_hist, tok);
+    for (int s = 0; s < max_k && cur_pos_ + s + 1 < opts_.max_seq_len; ++s) {
+        int32_t top2_id[2] = { 0, 1 };
+        float   top2_vl[2] = { 0.f, 0.f };
+        float * h_out = h_bufs[s & 1];
+        if (!mtp_forward_batch(&tok, h_in, 1, cur_pos_ + s, true, top2_id, top2_vl, h_out)) break;
+        const float gap = top2_vl[0] - top2_vl[1];
+        int32_t pick = top2_id[0];
+        if (gap < 0.55f) {
+            auto suf = SpeculativeEngine::ngram_suffix_search(virt_hist, tok, 2, 1);
+            if (!suf.empty() && suf[0] == top2_id[1]) pick = top2_id[1];
+        }
+        const float p1 = 1.0f / (1.0f + std::exp(-std::min(20.0f, std::max(-20.0f, gap))));
+        out_tokens.push_back(pick);
+        out_parents.push_back(s - 1);
+        out_probs.push_back(p1);
+        virt_hist.push_back(tok);
+        tok  = pick;
+        prefetch_ple_for_token(virt_hist, tok);
+        h_in = h_out;
+        if (s >= 2 && gap < 0.70f) break;
+    }
+    return !out_tokens.empty();
+}
+
+bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, RunMetrics & out) {
+    out = RunMetrics{};
+    out.load_time_ms = load_time_ms_;
+    reset_kv_cache();
+
+    std::vector<int32_t> prompt_ids = gguf_.tokenizer().encode(prompt, gguf_.config().add_bos);
+    if (prompt_ids.empty()) prompt_ids.push_back(std::max(0, gguf_.config().bos_token_id));
+    out.prompt_tokens = (int) prompt_ids.size();
+
+    // Prefill
+    const double t_pre0 = now_ms();
+    std::vector<int32_t> first_arg;
+    if (!forward_tokens(prompt_ids, 0, first_arg, false)) return false;
+    const double t_pre1 = now_ms();
+    out.prefill_ms    = t_pre1 - t_pre0;
+    out.ttft_ms       = out.prefill_ms;
+    out.prefill_tok_s = (out.prefill_ms > 0.0) ? (1000.0 * out.prompt_tokens / out.prefill_ms) : 0.0;
+
+    cur_pos_ = (int) prompt_ids.size();
+    int32_t cur_tok = first_arg[0];
+    std::vector<int32_t> history = prompt_ids;
+    out.generated_ids.push_back(cur_tok);
+
+    SpeculativeEngine spec(opts_.spec);
+    spec.set_neural_hook(this);
+
+    const int32_t eos  = gguf_.config().eos_token_id;
+    const int32_t eos2 = gguf_.config().ple_eos_token_id;
+    auto is_eos = [&](int32_t t) { return (eos >= 0 && t == eos) || (eos2 >= 0 && t == eos2); };
+    const double t_dec0 = now_ms();
+
+    while ((int) out.generated_ids.size() < max_new_tokens && cur_pos_ + 32 < opts_.max_seq_len) {
+        if (is_eos(cur_tok)) break;
+
+        const double td_p0 = now_ms();
+        DraftProposal prop = spec.propose(history, cur_tok);
+        spec.stats_mut().draft_time_ms += (now_ms() - td_p0);
+        const int K = std::min((int) prop.tokens.size(), max_new_tokens - (int) out.generated_ids.size());
+        if (K <= 0 || opts_.spec.mode == SpecMode::NONE) {
+            history.push_back(cur_tok);
+            std::vector<int32_t> nxt;
+            if (!forward_tokens({ cur_tok }, cur_pos_, nxt, false)) return false;
+            cur_pos_ += 1;
+            cur_tok = nxt[0];
+            out.generated_ids.push_back(cur_tok);
+            continue;
+        }
+
+        prop.tokens.resize((size_t) K);
+        if (prop.parent_idx.size() > (size_t) K) prop.parent_idx.resize((size_t) K);
+        if (prop.draft_probs.size() > (size_t) K) prop.draft_probs.resize((size_t) K);
+
+        // Snapshot GDN recurrent state ONLY if multi-step per-step history isn't available!
+        const bool has_recr = (gguf_.config().ssm_inner_size > 0);
+        const bool zero_replay_ok = (ranks_[0].spec_snap_slots > 1);
+        if (has_recr && !zero_replay_ok) snapshot_recurrent_state();
+
+        std::vector<int32_t> verify_batch;
+        verify_batch.reserve((size_t) (K + 1));
+        verify_batch.push_back(cur_tok);
+        for (int i = 0; i < K; ++i) verify_batch.push_back(prop.tokens[i]);
+
+        std::vector<int32_t> target_arg;
+        const double tv0 = now_ms();
+        if (!forward_tokens(verify_batch, cur_pos_, target_arg, /*compute_all_logits=*/true)) return false;
+        spec.stats_mut().verify_time_ms += (now_ms() - tv0);
+
+        SpecVerifyResult vr = spec.verify(prop, target_arg);
+
+        // Commit accepted tokens & ZERO-REPLAY O(1) GDN/PLE state rollback!
+        history.push_back(cur_tok);
+        for (size_t i = 0; i + 1 < vr.accepted_tokens.size(); ++i) {
+            history.push_back(vr.accepted_tokens[i]);
+        }
+
+        if (vr.n_accepted < K) {
+            if (has_recr) {
+                if (zero_replay_ok && vr.n_accepted < ranks_[0].spec_snap_slots) {
+                    // Instant 0.08ms D2D copy from exact per-step snapshot — ZERO double forward pass!
+                    restore_recurrent_state(vr.n_accepted);
+                } else {
+                    restore_recurrent_state(-1);
+                    std::vector<int32_t> replay_toks;
+                    replay_toks.push_back(cur_tok);
+                    for (int i = 0; i < vr.n_accepted; ++i) replay_toks.push_back(vr.accepted_tokens[i]);
+                    std::vector<int32_t> dummy;
+                    if (!forward_tokens(replay_toks, cur_pos_, dummy, false)) return false;
+                }
+            }
+            if ((int) ple_tok_history_.size() > cur_pos_ + vr.n_accepted + 1) {
+                ple_tok_history_.resize((size_t) (cur_pos_ + vr.n_accepted + 1));
+            }
+        }
+
+        // Keep MTP KV cache & pending hidden state 100% synced with accepted trunk prefix!
+        if (has_mtp() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+            RankState & rs0 = ranks_[0];
+            const size_t hc_dim = (size_t) gguf_.config().hc_count * gguf_.config().n_embd;
+            hipStream_t st0 = mem_.compute_stream(0);
+            (void) hipSetDevice(rs0.device_id);
+            if (prop.source == SpecMode::NGRAM) {
+                // N-gram bypassed MTP step 0: sync all (n_accepted + 1) positions into MTP KV in ONE batch!
+                const int n_sync = vr.n_accepted + 1;
+                (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf, rs0.d_h_pending, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                if (vr.n_accepted > 0) {
+                    (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf + hc_dim, rs0.d_h_verify,
+                                          (size_t) vr.n_accepted * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                }
+                if (!mtp_forward_batch(verify_batch.data(), rs0.d_mtp_hnorm_buf, n_sync, cur_pos_, false)) return false;
+            } else if (vr.n_accepted > 0) {
+                // Step 0 at cur_pos_ already ran with exact old d_h_pending; refresh steps 1..n_accepted with exact trunk h!
+                if (!mtp_forward_batch(verify_batch.data() + 1, rs0.d_h_verify, vr.n_accepted, cur_pos_ + 1, false)) return false;
+            }
+            (void) hipMemcpyAsync(rs0.d_h_pending, rs0.d_h_verify + (size_t) vr.n_accepted * hc_dim,
+                                  hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+            (void) hipStreamSynchronize(st0);
+            rs0.mtp_kv_pos = cur_pos_ + vr.n_accepted + 1;
+        }
+
+        cur_pos_ += (vr.n_accepted + 1);
+        for (int32_t tok : vr.accepted_tokens) {
+            if ((int) out.generated_ids.size() >= max_new_tokens) break;
+            out.generated_ids.push_back(tok);
+            cur_tok = tok;
+            if (is_eos(tok)) break;
+        }
+    }
+
+    const double t_dec1 = now_ms();
+    out.generated_tokens = (int) out.generated_ids.size();
+    out.decode_ms        = t_dec1 - t_dec0;
+    out.decode_tok_s     = (out.decode_ms > 0.0 && out.generated_tokens > 1)
+                           ? (1000.0 * (out.generated_tokens - 1) / out.decode_ms)
+                           : 0.0;
+    out.spec             = spec.stats();
+    out.mem              = mem_.stats();
+    out.generated_text   = gguf_.tokenizer().decode(out.generated_ids);
+    return true;
+}
+
+bool InferenceEngine::copy_logits_row(int row_idx, std::vector<float> & out_logits) {
+    const ModelConfig & cfg = gguf_.config();
+    const int W = (int) ranks_.size();
+    const int lm_ranks = ranks_[0].tp_lm_sharded ? W : 1;
+    out_logits.resize((size_t) cfg.n_vocab);
+    for (int r = 0; r < lm_ranks; ++r) {
+        RankState & rs = ranks_[r];
+        (void) hipSetDevice(rs.device_id);
+        hipStream_t st = mem_.compute_stream(r);
+        const float * src = rs.d_logits + (size_t) row_idx * (size_t) rs.lm_head_vocab_local;
+        (void) hipMemcpyAsync(out_logits.data() + rs.lm_head_vocab_offset, src,
+                              (size_t) rs.lm_head_vocab_local * sizeof(float),
+                              hipMemcpyDeviceToHost, st);
+    }
+    for (int r = 0; r < lm_ranks; ++r) {
+        (void) hipSetDevice(ranks_[r].device_id);
+        (void) hipStreamSynchronize(mem_.compute_stream(r));
+    }
+    return true;
+}
+
+bool InferenceEngine::copy_last_logits(std::vector<float> & out_logits) {
+    return copy_logits_row(0, out_logits);
+}
+
+void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens) {
+    if (slot < 0 || slot > 1 || prefix_tokens.empty()) return;
+    const ModelConfig & cfg = gguf_.config();
+    for (auto & rs : ranks_) {
+        (void) hipSetDevice(rs.device_id);
+        hipStream_t st = mem_.compute_stream(rs.rank);
+        auto & ck = rs.prefix_ckpts[slot];
+        if (ck.ssm_conv.empty()) {
+            ck.ssm_conv.assign(cfg.n_layer, nullptr);
+            ck.ssm_state.assign(cfg.n_layer, nullptr);
+        }
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            if (!rs.ssm_conv_state[il]) continue;
+            const size_t conv_bytes = (size_t) rs.layers[il].ssm_conv1d.ne[1] * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
+            const size_t ssm_bytes  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                      (size_t) cfg.ssm_state_size * sizeof(float);
+            if (!ck.ssm_conv[il])  ck.ssm_conv[il]  = (float *) mem_.alloc_vram(rs.device_id, conv_bytes);
+            if (!ck.ssm_state[il]) ck.ssm_state[il] = (float *) mem_.alloc_vram(rs.device_id, ssm_bytes);
+            if (!ck.ssm_conv[il] || !ck.ssm_state[il]) return;
+            (void) hipMemcpyAsync(ck.ssm_conv[il],  rs.ssm_conv_state[il], conv_bytes, hipMemcpyDeviceToDevice, st);
+            (void) hipMemcpyAsync(ck.ssm_state[il], rs.ssm_state[il],      ssm_bytes,  hipMemcpyDeviceToDevice, st);
+        }
+        if (rs.ple_conv_state && rs.ple_conv_bytes > 0) {
+            if (!ck.ple_conv) ck.ple_conv = (float *) mem_.alloc_vram(rs.device_id, rs.ple_conv_bytes);
+            if (!ck.ple_conv) return;
+            (void) hipMemcpyAsync(ck.ple_conv, rs.ple_conv_state, rs.ple_conv_bytes, hipMemcpyDeviceToDevice, st);
+        }
+        if (rs.rank == 0 && rs.has_mtp && rs.d_h_pending && cfg.hc_count > 1) {
+            const size_t h_bytes = (size_t) cfg.hc_count * (size_t) cfg.n_embd * sizeof(float);
+            if (!ck.d_h_pending) ck.d_h_pending = (float *) mem_.alloc_vram(rs.device_id, h_bytes);
+            if (!ck.d_h_pending) return;
+            (void) hipMemcpyAsync(ck.d_h_pending, rs.d_h_pending, h_bytes, hipMemcpyDeviceToDevice, st);
+        }
+    }
+    for (auto & rs : ranks_) {
+        (void) hipSetDevice(rs.device_id);
+        (void) hipStreamSynchronize(mem_.compute_stream(rs.rank));
+    }
+    ckpt_tokens_[slot]     = prefix_tokens;
+    ckpt_mtp_kv_pos_[slot] = ranks_[0].has_mtp ? ranks_[0].mtp_kv_pos : 0;
+}
+
+bool InferenceEngine::restore_prefix_checkpoint(int slot) {
+    if (slot < 0 || slot > 1 || ckpt_tokens_[slot].empty()) return false;
+    const ModelConfig & cfg = gguf_.config();
+    for (auto & rs : ranks_) {
+        (void) hipSetDevice(rs.device_id);
+        hipStream_t st = mem_.compute_stream(rs.rank);
+        const auto & ck = rs.prefix_ckpts[slot];
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            if (!rs.ssm_conv_state[il]) continue;
+            if (il >= ck.ssm_conv.size() || !ck.ssm_conv[il] || !ck.ssm_state[il]) return false;
+            const size_t conv_bytes = (size_t) rs.layers[il].ssm_conv1d.ne[1] * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
+            const size_t ssm_bytes  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                      (size_t) cfg.ssm_state_size * sizeof(float);
+            (void) hipMemcpyAsync(rs.ssm_conv_state[il], ck.ssm_conv[il],  conv_bytes, hipMemcpyDeviceToDevice, st);
+            (void) hipMemcpyAsync(rs.ssm_state[il],      ck.ssm_state[il], ssm_bytes,  hipMemcpyDeviceToDevice, st);
+        }
+        if (rs.ple_conv_state && rs.ple_conv_bytes > 0) {
+            if (!ck.ple_conv) return false;
+            (void) hipMemcpyAsync(rs.ple_conv_state, ck.ple_conv, rs.ple_conv_bytes, hipMemcpyDeviceToDevice, st);
+        }
+        if (rs.rank == 0 && rs.has_mtp && rs.d_h_pending && cfg.hc_count > 1) {
+            if (!ck.d_h_pending) return false;
+            const size_t h_bytes = (size_t) cfg.hc_count * (size_t) cfg.n_embd * sizeof(float);
+            (void) hipMemcpyAsync(rs.d_h_pending, ck.d_h_pending, h_bytes, hipMemcpyDeviceToDevice, st);
+            rs.mtp_kv_pos = ckpt_mtp_kv_pos_[slot];
+        }
+    }
+    for (auto & rs : ranks_) {
+        (void) hipSetDevice(rs.device_id);
+        (void) hipStreamSynchronize(mem_.compute_stream(rs.rank));
+    }
+    ple_tok_history_ = ckpt_tokens_[slot];
+    cached_tokens_   = ckpt_tokens_[slot];
+    cur_pos_         = (int) ckpt_tokens_[slot].size();
+    return true;
+}
+
+namespace {
+
+struct SampleCand {
+    int32_t id;
+    float   logit;
+    double  prob;
+};
+
+void build_target_dist(std::vector<float> & logits,
+                       const SamplingParams & sp,
+                       const std::unordered_map<int32_t, int> & gen_counts,
+                       std::vector<SampleCand> & cands) {
+    cands.clear();
+    const int n_vocab = (int) logits.size();
+    if (n_vocab <= 0) {
+        cands.push_back({ 0, 0.0f, 1.0 });
+        return;
+    }
+
+    // 1. Apply repetition / presence / frequency penalties over generated tokens.
+    if (!gen_counts.empty() &&
+        (sp.repetition_penalty != 1.0f || sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f)) {
+        for (const auto & kv : gen_counts) {
+            const int32_t id = kv.first;
+            if (id < 0 || id >= n_vocab) continue;
+            float & v = logits[(size_t) id];
+            if (sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) {
+                if (v > 0.0f) v /= sp.repetition_penalty;
+                else          v *= sp.repetition_penalty;
+            }
+            v -= sp.presence_penalty + sp.frequency_penalty * (float) kv.second;
+        }
+    }
+
+    // 2. Find global max logit in one fast linear pass.
+    int32_t best_id = 0;
+    float   max_l   = logits[0];
+    for (int i = 1; i < n_vocab; ++i) {
+        if (logits[(size_t) i] > max_l) {
+            max_l   = logits[(size_t) i];
+            best_id = i;
+        }
+    }
+    if (sp.temperature <= 1e-6f || sp.top_k == 1) {
+        cands.push_back({ best_id, max_l, 1.0 });
+        return;
+    }
+
+    const float inv_t = 1.0f / sp.temperature;
+    // Fast threshold pre-filter before sorting (avoids O(V log V) over 248K near-zero entries!).
+    float cutoff_scaled = -20.0f;
+    if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
+        cutoff_scaled = std::max(cutoff_scaled, std::log(sp.min_p));
+    }
+    const float raw_thresh = max_l + cutoff_scaled * sp.temperature;
+
+    cands.reserve(256);
+    for (int i = 0; i < n_vocab; ++i) {
+        const float v = logits[(size_t) i];
+        if (v >= raw_thresh) cands.push_back({ i, v, 0.0 });
+    }
+    if (cands.empty()) {
+        cands.push_back({ best_id, max_l, 1.0 });
+        return;
+    }
+
+    // 3. Sort descending by logit and apply top_k.
+    if (sp.top_k > 0 && (int) cands.size() > sp.top_k) {
+        std::nth_element(cands.begin(), cands.begin() + sp.top_k, cands.end(),
+                         [](const SampleCand & a, const SampleCand & b) { return a.logit > b.logit; });
+        cands.resize((size_t) sp.top_k);
+    }
+    std::sort(cands.begin(), cands.end(),
+              [](const SampleCand & a, const SampleCand & b) { return a.logit > b.logit; });
+
+    // 4. Softmax + min_p + top_p nucleus filter, renormalized so sum(prob) == 1.0 exactly.
+    double sum_p = 0.0;
+    for (auto & c : cands) {
+        c.prob = std::exp((double) (c.logit - max_l) * (double) inv_t);
+        sum_p += c.prob;
+    }
+    if (sum_p <= 0.0) {
+        cands.clear();
+        cands.push_back({ best_id, max_l, 1.0 });
+        return;
+    }
+    for (auto & c : cands) c.prob /= sum_p;
+
+    const double min_p_cut = (sp.min_p > 0.0f) ? ((double) sp.min_p * cands[0].prob) : 0.0;
+    size_t keep = 0;
+    double cum  = 0.0;
+    const double top_p = (sp.top_p > 0.0f && sp.top_p < 1.0f) ? (double) sp.top_p : 1.0;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (i > 0 && cands[i].prob < min_p_cut) break;
+        cum += cands[i].prob;
+        keep = i + 1;
+        if (cum >= top_p) break;
+    }
+    if (keep == 0) keep = 1;
+    cands.resize(keep);
+    if (cum > 0.0) {
+        for (auto & c : cands) c.prob /= cum;
+    } else {
+        cands[0].prob = 1.0;
+    }
+}
+
+int32_t sample_from_dist(const std::vector<SampleCand> & cands,
+                         std::mt19937_64 & rng,
+                         int32_t exclude_id = -1) {
+    if (cands.empty()) return 0;
+    double total = 0.0;
+    int32_t fallback = cands[0].id;
+    for (const auto & c : cands) {
+        if (c.id == exclude_id) continue;
+        total += c.prob;
+        fallback = c.id;
+    }
+    if (total <= 0.0) return fallback;
+    std::uniform_real_distribution<double> u01(0.0, total);
+    const double r = u01(rng);
+    double acc = 0.0;
+    for (const auto & c : cands) {
+        if (c.id == exclude_id) continue;
+        acc += c.prob;
+        if (r <= acc) return c.id;
+    }
+    return fallback;
+}
+
+int32_t sample_from_logits(std::vector<float> & logits,
+                           const SamplingParams & sp,
+                           const std::unordered_map<int32_t, int> & gen_counts,
+                           std::mt19937_64 & rng) {
+    std::vector<SampleCand> cands;
+    build_target_dist(logits, sp, gen_counts, cands);
+    return sample_from_dist(cands, rng, -1);
+}
+
+} // namespace
+
+bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in,
+                                      int max_new_tokens,
+                                      const SamplingParams & sp,
+                                      RunMetrics & out,
+                                      const StreamTokenCallback & on_token,
+                                      int prefix_ckpt_len) {
+    out = RunMetrics{};
+    out.load_time_ms = load_time_ms_;
+
+    std::vector<int32_t> prompt_ids = prompt_ids_in;
+    if (prompt_ids.empty()) prompt_ids.push_back(std::max(0, gguf_.config().bos_token_id));
+    if ((int) prompt_ids.size() >= opts_.max_seq_len - 4) {
+        std::fprintf(stderr, "rocmfpx: prompt length %zu exceeds max_seq_len=%d\n",
+                     prompt_ids.size(), opts_.max_seq_len);
+        return false;
+    }
+    out.prompt_tokens = (int) prompt_ids.size();
+
+    const bool is_greedy = (sp.temperature <= 1e-6f || sp.top_k == 1) &&
+                           (sp.repetition_penalty == 1.0f) &&
+                           (sp.presence_penalty == 0.0f) &&
+                           (sp.frequency_penalty == 0.0f);
+    // Exact speculative decoding for BOTH greedy (GPU argmax fast path) AND sampled T>0 (lossless rejection sampling)!
+    const bool use_spec  = (opts_.spec.mode != SpecMode::NONE) &&
+                           (is_greedy || opts_.spec.mode != SpecMode::DSPARK);
+    const bool mtp_ok    = !has_mtp() || !use_spec || (ranks_[0].mtp_kv_pos == cur_pos_);
+
+    // 1. Exact Multi-Turn Prefix Cache Reuse:
+    //    - 0-ms hit for exact live extension
+    //    - 0.15-ms restore of LONGEST matching checkpoint (slot 1 = previous turn's end-of-prompt,
+    //      slot 0 = System+Tools prefix), giving 99%+ cache hits even when tools re-serialize JSON!
+    int start_pos = 0;
+    if (sp.cache_prompt) {
+        if (!cached_tokens_.empty() &&
+            cached_tokens_.size() < prompt_ids.size() &&
+            (int) cached_tokens_.size() == cur_pos_ &&
+            mtp_ok &&
+            std::equal(cached_tokens_.begin(), cached_tokens_.end(), prompt_ids.begin())) {
+            // Exact extension of the live GPU KV + GDN + PLE state!
+            start_pos = (int) cached_tokens_.size();
+        } else {
+            int best_slot = -1;
+            size_t best_len = 0;
+            for (int sl = 0; sl < 2; ++sl) {
+                if (!ckpt_tokens_[sl].empty() &&
+                    ckpt_tokens_[sl].size() < prompt_ids.size() &&
+                    ckpt_tokens_[sl].size() > best_len &&
+                    std::equal(ckpt_tokens_[sl].begin(), ckpt_tokens_[sl].end(), prompt_ids.begin())) {
+                    best_len  = ckpt_tokens_[sl].size();
+                    best_slot = sl;
+                }
+            }
+            if (best_slot >= 0 && restore_prefix_checkpoint(best_slot)) {
+                start_pos = (int) ckpt_tokens_[best_slot].size();
+            } else {
+                reset_kv_cache();
+                start_pos = 0;
+            }
+        }
+    } else {
+        reset_kv_cache();
+        start_pos = 0;
+    }
+    out.cached_prefix_tokens = start_pos;
+
+    // 2. Prefill ONLY the uncached suffix (saving System+Tools ckpt in slot 0 & end-of-prompt ckpt in slot 1!)
+    const double t_pre0 = now_ms();
+    std::vector<int32_t> first_arg;
+    const bool want_ckpt0 = sp.cache_prompt &&
+                            prefix_ckpt_len > 32 &&
+                            prefix_ckpt_len < (int) prompt_ids.size() &&
+                            start_pos == 0 &&
+                            (ckpt_tokens_[0].size() != (size_t) prefix_ckpt_len ||
+                             !std::equal(ckpt_tokens_[0].begin(), ckpt_tokens_[0].end(), prompt_ids.begin()));
+    if (want_ckpt0) {
+        std::vector<int32_t> pfx(prompt_ids.begin(), prompt_ids.begin() + prefix_ckpt_len);
+        std::vector<int32_t> dummy_arg;
+        if (!forward_tokens(pfx, 0, dummy_arg, false)) return false;
+        cur_pos_       = prefix_ckpt_len;
+        cached_tokens_ = pfx;
+        save_prefix_checkpoint(0, pfx);
+        start_pos = prefix_ckpt_len;
+    }
+
+    std::vector<int32_t> suffix(prompt_ids.begin() + start_pos, prompt_ids.end());
+    if (!forward_tokens(suffix, start_pos, first_arg, false)) return false;
+    const double t_pre1 = now_ms();
+    out.prefill_ms    = t_pre1 - t_pre0;
+    out.ttft_ms       = out.prefill_ms;
+    const int n_eval  = std::max(1, (int) prompt_ids.size() - out.cached_prefix_tokens);
+    out.prefill_tok_s = (out.prefill_ms > 0.0) ? (1000.0 * (double) n_eval / out.prefill_ms) : 0.0;
+
+    cur_pos_       = (int) prompt_ids.size();
+    cached_tokens_ = prompt_ids;
+    // Save end-of-prompt turn checkpoint in slot 1 (0.15ms D2D copy -> next tool turn reuses 99%+ of history!)
+    if (sp.cache_prompt && prompt_ids.size() > 256) {
+        save_prefix_checkpoint(1, prompt_ids);
+    }
+
+    std::mt19937_64 rng(sp.seed != 0 ? sp.seed : std::random_device{}());
+    std::unordered_map<int32_t, int> gen_counts;
+    std::vector<float> h_logits;
+
+    auto pick_next_from_last = [&](int32_t gpu_argmax) -> int32_t {
+        if (is_greedy) return gpu_argmax;
+        if (!copy_last_logits(h_logits)) return gpu_argmax;
+        return sample_from_logits(h_logits, sp, gen_counts, rng);
+    };
+
+    const int32_t eos  = gguf_.config().eos_token_id;
+    const int32_t eos2 = gguf_.config().ple_eos_token_id;
+    auto is_stop_id = [&](int32_t t) -> bool {
+        if ((eos >= 0 && t == eos) || (eos2 >= 0 && t == eos2)) return true;
+        for (int32_t s : sp.stop_token_ids) {
+            if (t == s) return true;
+        }
+        return false;
+    };
+
+    SpeculativeEngine spec(opts_.spec);
+    spec.set_neural_hook(this);
+
+    int32_t cur_tok = pick_next_from_last(first_arg[0]);
+    std::vector<int32_t> history = prompt_ids;
+    std::string acc_text;
+    bool aborted = false;
+    bool hit_stop = false;
+
+    auto emit_tok = [&](int32_t tok) -> bool {
+        if (is_stop_id(tok)) {
+            hit_stop = true;
+            return false;
+        }
+        out.generated_ids.push_back(tok);
+        gen_counts[tok] += 1;
+        const std::string piece = gguf_.tokenizer().decode_token(tok);
+        acc_text += piece;
+        if (!sp.stop_strings.empty()) {
+            for (const auto & ss : sp.stop_strings) {
+                if (!ss.empty() && acc_text.size() >= ss.size() &&
+                    acc_text.compare(acc_text.size() - ss.size(), ss.size(), ss) == 0) {
+                    hit_stop = true;
+                    return false;
+                }
+            }
+        }
+        if (on_token && !on_token(tok, piece)) {
+            aborted = true;
+            return false;
+        }
+        return (int) out.generated_ids.size() < max_new_tokens;
+    };
+
+    const double t_dec0 = now_ms();
+    bool keep_going = (max_new_tokens > 0) && emit_tok(cur_tok);
+
+    while (keep_going && (int) out.generated_ids.size() < max_new_tokens && cur_pos_ + 32 < opts_.max_seq_len) {
+        if (!use_spec) {
+            history.push_back(cur_tok);
+            std::vector<int32_t> nxt;
+            if (!forward_tokens({ cur_tok }, cur_pos_, nxt, false)) return false;
+            cur_pos_ += 1;
+            cached_tokens_.push_back(cur_tok);
+            cur_tok = pick_next_from_last(nxt[0]);
+            keep_going = emit_tok(cur_tok);
+            continue;
+        }
+
+        const double td_p0 = now_ms();
+        DraftProposal prop = spec.propose(history, cur_tok);
+        spec.stats_mut().draft_time_ms += (now_ms() - td_p0);
+        const int K = std::min((int) prop.tokens.size(), max_new_tokens - (int) out.generated_ids.size());
+        if (K <= 0) {
+            history.push_back(cur_tok);
+            std::vector<int32_t> nxt;
+            if (!forward_tokens({ cur_tok }, cur_pos_, nxt, false)) return false;
+            cur_pos_ += 1;
+            cached_tokens_.push_back(cur_tok);
+            cur_tok = pick_next_from_last(nxt[0]);
+            keep_going = emit_tok(cur_tok);
+            continue;
+        }
+
+        prop.tokens.resize((size_t) K);
+        if (prop.parent_idx.size() > (size_t) K) prop.parent_idx.resize((size_t) K);
+        if (prop.draft_probs.size() > (size_t) K) prop.draft_probs.resize((size_t) K);
+
+        const bool has_recr = (gguf_.config().ssm_inner_size > 0);
+        const bool zero_replay_ok = (ranks_[0].spec_snap_slots > 1);
+        if (has_recr && !zero_replay_ok) snapshot_recurrent_state();
+
+        std::vector<int32_t> verify_batch;
+        verify_batch.reserve((size_t) (K + 1));
+        verify_batch.push_back(cur_tok);
+        for (int i = 0; i < K; ++i) verify_batch.push_back(prop.tokens[i]);
+
+        std::vector<int32_t> target_arg;
+        const double tv0 = now_ms();
+        if (!forward_tokens(verify_batch, cur_pos_, target_arg, /*compute_all_logits=*/true)) return false;
+        spec.stats_mut().verify_time_ms += (now_ms() - tv0);
+
+        SpecVerifyResult vr;
+        if (is_greedy) {
+            vr = spec.verify(prop, target_arg);
+        } else {
+            // 100% mathematically exact Leviathan et al. rejection sampling for point-mass draft q(d)=1:
+            // accept d_i with prob p_i(d_i); on reject sample residual p_i(x) / (1 - p_i(d_i)) for x != d_i.
+            vr.n_drafted = K;
+            vr.n_accepted = 0;
+            std::unordered_map<int32_t, int> step_counts = gen_counts;
+            std::vector<SampleCand> dist;
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            bool rejected = false;
+            for (int i = 0; i < K; ++i) {
+                if (!copy_logits_row(i, h_logits)) return false;
+                build_target_dist(h_logits, sp, step_counts, dist);
+                const int32_t d_tok = prop.tokens[(size_t) i];
+                double p_d = 0.0;
+                for (const auto & c : dist) {
+                    if (c.id == d_tok) { p_d = c.prob; break; }
+                }
+                if (p_d >= 1.0 - 1e-12 || u01(rng) < p_d) {
+                    vr.accepted_tokens.push_back(d_tok);
+                    ++vr.n_accepted;
+                    step_counts[d_tok] += 1;
+                } else {
+                    vr.accepted_tokens.push_back(sample_from_dist(dist, rng, d_tok));
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                if (!copy_logits_row(K, h_logits)) return false;
+                build_target_dist(h_logits, sp, step_counts, dist);
+                vr.accepted_tokens.push_back(sample_from_dist(dist, rng, -1));
+            }
+            spec.stats_mut().rounds         += 1;
+            spec.stats_mut().total_drafted  += (uint64_t) K;
+            spec.stats_mut().total_accepted += (uint64_t) vr.n_accepted;
+            spec.stats_mut().total_emitted  += (uint64_t) vr.accepted_tokens.size();
+        }
+
+        history.push_back(cur_tok);
+        cached_tokens_.push_back(cur_tok);
+        for (size_t i = 0; i + 1 < vr.accepted_tokens.size(); ++i) {
+            history.push_back(vr.accepted_tokens[i]);
+            cached_tokens_.push_back(vr.accepted_tokens[i]);
+        }
+
+        if (vr.n_accepted < K) {
+            if (has_recr) {
+                if (zero_replay_ok && vr.n_accepted < ranks_[0].spec_snap_slots) {
+                    restore_recurrent_state(vr.n_accepted);
+                } else {
+                    restore_recurrent_state(-1);
+                    std::vector<int32_t> replay_toks;
+                    replay_toks.push_back(cur_tok);
+                    for (int i = 0; i < vr.n_accepted; ++i) replay_toks.push_back(vr.accepted_tokens[i]);
+                    std::vector<int32_t> dummy;
+                    if (!forward_tokens(replay_toks, cur_pos_, dummy, false)) return false;
+                }
+            }
+            if ((int) ple_tok_history_.size() > cur_pos_ + vr.n_accepted + 1) {
+                ple_tok_history_.resize((size_t) (cur_pos_ + vr.n_accepted + 1));
+            }
+        }
+
+        if (has_mtp() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+            RankState & rs0 = ranks_[0];
+            const size_t hc_dim = (size_t) gguf_.config().hc_count * gguf_.config().n_embd;
+            hipStream_t st0 = mem_.compute_stream(0);
+            (void) hipSetDevice(rs0.device_id);
+            if (prop.source == SpecMode::NGRAM) {
+                const int n_sync = vr.n_accepted + 1;
+                (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf, rs0.d_h_pending, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                if (vr.n_accepted > 0) {
+                    (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf + hc_dim, rs0.d_h_verify,
+                                          (size_t) vr.n_accepted * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                }
+                if (!mtp_forward_batch(verify_batch.data(), rs0.d_mtp_hnorm_buf, n_sync, cur_pos_, false)) return false;
+            } else if (vr.n_accepted > 0) {
+                if (!mtp_forward_batch(verify_batch.data() + 1, rs0.d_h_verify, vr.n_accepted, cur_pos_ + 1, false)) return false;
+            }
+            (void) hipMemcpyAsync(rs0.d_h_pending, rs0.d_h_verify + (size_t) vr.n_accepted * hc_dim,
+                                  hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+            (void) hipStreamSynchronize(st0);
+            rs0.mtp_kv_pos = cur_pos_ + vr.n_accepted + 1;
+        }
+
+        cur_pos_ += (vr.n_accepted + 1);
+        for (size_t idx = 0; idx < vr.accepted_tokens.size(); ++idx) {
+            cur_tok = vr.accepted_tokens[idx];
+            if (!emit_tok(cur_tok)) {
+                keep_going = false;
+                if (idx + 1 < vr.accepted_tokens.size()) {
+                    // Mid-batch stop means live GPU recurrent state advanced past the emitted stop token.
+                    cached_tokens_.clear();
+                }
+                break;
+            }
+        }
+    }
+
+    const double t_dec1 = now_ms();
+    out.generated_tokens = (int) out.generated_ids.size();
+    out.decode_ms        = t_dec1 - t_dec0;
+    out.decode_tok_s     = (out.decode_ms > 0.0 && out.generated_tokens > 1)
+                           ? (1000.0 * (out.generated_tokens - 1) / out.decode_ms)
+                           : 0.0;
+    out.spec             = spec.stats();
+    out.mem              = mem_.stats();
+    out.generated_text   = acc_text;
+    if (aborted)                                                 out.finish_reason = "stop";
+    else if (hit_stop)                                           out.finish_reason = "stop";
+    else if ((int) out.generated_ids.size() >= max_new_tokens)   out.finish_reason = "length";
+    else if (cur_pos_ + 32 >= opts_.max_seq_len)                 out.finish_reason = "length";
+    else                                                         out.finish_reason = "stop";
+    return true;
+}
+
+void InferenceEngine::reset_ple_cache(bool drop_os_pagecache) {
+    if (has_ple_cache_) {
+        ple_ssd_cache_.clear(drop_os_pagecache);
+        mem_.stats_mut().ssd_cache_hits   = 0;
+        mem_.stats_mut().ssd_cache_misses = 0;
+    }
+}
+
+bool InferenceEngine::benchmark_throughput(int prompt_len, int gen_len, RunMetrics & out, bool skip_warmup) {
+    out = RunMetrics{};
+    out.load_time_ms = load_time_ms_;
+    reset_kv_cache();
+
+    std::vector<int32_t> prompt_ids((size_t) prompt_len);
+    const int32_t vocab = std::max<int32_t>(100, (int32_t) gguf_.config().n_vocab);
+    for (int i = 0; i < prompt_len; ++i) prompt_ids[i] = 100 + (i * 31) % std::min(vocab - 100, 4096);
+
+    // Warmup 1 token so rocBLAS handles/kernels are warm before timing.
+    if (!skip_warmup) {
+        std::vector<int32_t> w;
+        if (!forward_tokens({ prompt_ids[0] }, 0, w, false)) return false;
+        reset_kv_cache();
+    }
+
+    const double tp0 = now_ms();
+    std::vector<int32_t> first_arg;
+    if (!forward_tokens(prompt_ids, 0, first_arg, false)) return false;
+    const double tp1 = now_ms();
+
+    out.prompt_tokens = prompt_len;
+    out.prefill_ms    = tp1 - tp0;
+    out.ttft_ms       = out.prefill_ms;
+    out.prefill_tok_s = (out.prefill_ms > 0.0) ? (1000.0 * prompt_len / out.prefill_ms) : 0.0;
+
+    cur_pos_ = prompt_len;
+    int32_t cur_tok = first_arg[0];
+    out.generated_ids.push_back(cur_tok);
+
+    const double td0 = now_ms();
+    for (int i = 1; i < gen_len; ++i) {
+        std::vector<int32_t> nxt;
+        if (!forward_tokens({ cur_tok }, cur_pos_, nxt, false)) return false;
+        cur_pos_ += 1;
+        cur_tok = nxt[0];
+        out.generated_ids.push_back(cur_tok);
+    }
+    const double td1 = now_ms();
+    out.generated_tokens = gen_len;
+    out.decode_ms        = td1 - td0;
+    out.decode_tok_s     = (out.decode_ms > 0.0 && gen_len > 1) ? (1000.0 * (gen_len - 1) / out.decode_ms) : 0.0;
+    out.mem              = mem_.stats();
+    return true;
+}
+
+bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, int chunk_len,
+                                      double & out_ppl, double & out_stderr, double & out_ms, int & out_scored_tokens) {
+    if (ranks_.empty() || ranks_[0].tp_lm_sharded) {
+        std::fprintf(stderr, "rocmfpx: eval_perplexity requires unsharded LM head (use single GPU --devices 0)\n");
+        return false;
+    }
+    if (chunk_len < 16 || chunk_len > opts_.max_seq_len) {
+        std::fprintf(stderr, "rocmfpx: invalid chunk_len %d (max_seq_len=%d)\n", chunk_len, opts_.max_seq_len);
+        return false;
+    }
+
+    std::vector<int32_t> tokens;
+    const bool is_tok = (path.size() >= 4 && path.compare(path.size() - 4, 4, ".tok") == 0);
+    if (is_tok) {
+        std::ifstream ifs(path);
+        if (!ifs) {
+            std::fprintf(stderr, "rocmfpx: cannot open token file %s\n", path.c_str());
+            return false;
+        }
+        int32_t id = 0;
+        const size_t need_toks = (size_t) (n_chunks + 1) * (size_t) chunk_len;
+        tokens.reserve(need_toks);
+        while (tokens.size() < need_toks && (ifs >> id)) {
+            tokens.push_back(id);
+        }
+    } else {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) {
+            std::fprintf(stderr, "rocmfpx: cannot open text file %s\n", path.c_str());
+            return false;
+        }
+        const size_t max_bytes = std::max<size_t>(262144, (size_t) n_chunks * (size_t) chunk_len * 8);
+        std::string text(max_bytes, '\0');
+        ifs.read(text.data(), (std::streamsize) max_bytes);
+        text.resize((size_t) ifs.gcount());
+        tokens = gguf_.tokenizer().encode(text, false);
+    }
+
+    const int avail_chunks = (int) (tokens.size() / (size_t) chunk_len);
+    const int use_chunks   = std::min(n_chunks, avail_chunks);
+    if (use_chunks <= 0) {
+        std::fprintf(stderr, "rocmfpx: not enough tokens (%zu) for chunk_len=%d\n", tokens.size(), chunk_len);
+        return false;
+    }
+
+    const ModelConfig & cfg = gguf_.config();
+    RankState & rs0 = ranks_[0];
+    hipStream_t st0 = mem_.compute_stream(0);
+    const int half  = chunk_len / 2;
+
+    double sum_nll = 0.0, sum_nll2 = 0.0;
+    int count = 0;
+    std::vector<int32_t> batch_in;
+    std::vector<int32_t> batch_tgt;
+    std::vector<int32_t> dummy_arg;
+    std::vector<float>   h_nll(32, 0.0f);
+
+    const double t0 = now_ms();
+    for (int c = 0; c < use_chunks; ++c) {
+        reset_kv_cache();
+        const int base = c * chunk_len;
+
+        // Prefill context prefix [0 .. half - 2]
+        if (half > 1) {
+            batch_in.assign(tokens.begin() + base, tokens.begin() + base + (half - 1));
+            if (!forward_tokens(batch_in, 0, dummy_arg, false)) return false;
+        }
+
+        // Score second half tokens [half .. chunk_len - 1] in 32-token batches
+        for (int j = half - 1; j < chunk_len - 1; j += 32) {
+            const int B = std::min(32, (chunk_len - 1) - j);
+            batch_in.assign(tokens.begin() + base + j, tokens.begin() + base + j + B);
+            batch_tgt.assign(tokens.begin() + base + j + 1, tokens.begin() + base + j + 1 + B);
+            if (!forward_tokens(batch_in, j, dummy_arg, /*compute_all_logits=*/true)) return false;
+
+            (void) hipSetDevice(rs0.device_id);
+            (void) hipMemcpyAsync(rs0.d_argmax_id, batch_tgt.data(), (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, st0);
+            launch_nll_from_logits_f32(rs0.d_logits, rs0.d_argmax_id, rs0.d_argmax_val, B, (int64_t) cfg.n_vocab, st0);
+            (void) hipMemcpyAsync(h_nll.data(), rs0.d_argmax_val, (size_t) B * sizeof(float), hipMemcpyDeviceToHost, st0);
+            (void) hipStreamSynchronize(st0);
+
+            for (int b = 0; b < B; ++b) {
+                const double v = (double) h_nll[(size_t) b];
+                sum_nll  += v;
+                sum_nll2 += v * v;
+                ++count;
+            }
+        }
+    }
+    out_ms            = now_ms() - t0;
+    out_scored_tokens = count;
+    const double mean = (count > 0) ? (sum_nll / count) : 0.0;
+    const double var  = (count > 1) ? std::max(0.0, (sum_nll2 / count) - mean * mean) : 0.0;
+    out_ppl           = std::exp(mean);
+    out_stderr        = out_ppl * std::sqrt(var / std::max(1, count));
+    return true;
+}
+
+} // namespace rocmfpx

@@ -1,0 +1,150 @@
+#pragma once
+
+#include "types.hpp"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace rocmfpx {
+
+struct GgufTensorInfo {
+    std::string name;
+    uint32_t    n_dims = 0;
+    int64_t     ne[4]  = { 1, 1, 1, 1 };
+    TensorType  type   = TensorType::UNKNOWN;
+    uint64_t    rel_offset = 0; // offset from data_offset
+    uint64_t    abs_offset = 0; // absolute byte offset in file
+    size_t      nbytes     = 0;
+};
+
+// Model-agnostic architecture hyperparameters auto-detected from any GGUF file.
+struct ModelConfig {
+    std::string architecture;   // e.g. "llama", "qwen2", "qwen3", "qwen35", "qwen4exp", "gemma2", "gemma3", "deepseek2"
+    std::string name;
+    uint32_t    n_layer         = 0; // trunk layers (excluding nextn MTP layers)
+    uint32_t    n_layer_all     = 0; // total block_count in GGUF
+    uint32_t    n_layer_nextn   = 0;
+    uint32_t    n_vocab         = 0;
+    uint32_t    n_embd          = 0;
+    uint32_t    n_ff            = 0;
+    uint32_t    n_ctx_train     = 4096;
+    uint32_t    n_head          = 0;
+    uint32_t    n_head_kv       = 0;
+    uint32_t    head_dim_k      = 0;
+    uint32_t    head_dim_v      = 0;
+    uint32_t    rope_dim        = 0;
+    float       rope_freq_base  = 10000.0f;
+    float       rms_eps         = 1e-6f;
+    bool        rms_weight_plus1 = false; // Gemma/Qwen3.5/Qwen4 check
+
+    // MoE parameters (0 for dense models like Llama, Gemma, Qwen Dense, Qwen3.5-0.8B)
+    uint32_t    n_expert          = 0;
+    uint32_t    n_expert_used     = 0;
+    uint32_t    n_ff_exp          = 0;
+    uint32_t    n_ff_shexp        = 0;
+    bool        moe_use_sigmoid   = false; // Sigmoid + exp_probs_b routing (DeepSeek-V3 / MiniCPM5)
+    bool        moe_norm_topk_prob = true; // expert_weights_norm
+    float       moe_routed_scale  = 1.0f;  // expert_weights_scale (e.g. 3.66 for MiniCPM5)
+
+    // Hybrid recurrent / Gated DeltaNet (GDN) parameters (0 for pure-attention models)
+    uint32_t    ssm_conv_kernel = 0;
+    uint32_t    ssm_state_size  = 0;
+    uint32_t    ssm_group_count = 0;
+    uint32_t    ssm_dt_rank     = 0;
+    uint32_t    ssm_inner_size  = 0;
+    uint32_t    full_attn_interval = 0;
+    std::vector<uint8_t> is_recurrent; // per-layer flag
+
+    // Hyper-Connections (Qwen4 / DeepSeek-V4)
+    uint32_t    hc_count        = 1;
+    uint32_t    hc_low_rank     = 0;
+
+    // Per-Layer Embeddings (PLE) n-gram hash table (Qwen4 / Gemma3n / Gemma4)
+    int32_t     ple_layer           = -1;
+    uint32_t    ple_ngram_size      = 0;
+    uint32_t    ple_heads_per_ngram = 0;
+    uint32_t    ple_n_heads         = 0;
+    uint32_t    ple_head_dim        = 0;
+    uint32_t    ple_conv_kernel     = 0;
+    int32_t     ple_eos_token_id    = -1;
+    std::vector<uint64_t> ple_multipliers;
+    std::vector<uint64_t> ple_head_offsets;
+    std::vector<uint64_t> ple_head_vocab_sizes;
+
+    // Prism Hadamard-256 input rotation metadata
+    uint32_t    hadamard_block_size = 0;
+    std::unordered_map<uint32_t, std::vector<int8_t>> hadamard_signs; // width -> {-1, +1}[width]
+    std::unordered_set<std::string>                   hadamard_weights;
+
+    // Tokenizer metadata
+    int32_t     bos_token_id = -1;
+    int32_t     eos_token_id = -1;
+    int32_t     pad_token_id = -1;
+    bool        add_bos      = false;
+    bool        has_attn_gate     = false; // Qwen3.5 / Qwen4 joint Q+gate attention output sigmoid gate
+    bool        has_sep_attn_gate = false; // Separate blk.{i}.attn_gate.weight on full-attention layers (MiniCPM5)
+    bool        tied_embeddings   = false;
+};
+
+class SimpleTokenizer {
+public:
+    std::vector<std::string> id_to_token;
+    std::vector<uint8_t>     token_is_special; // GGUF token_type == 3 (CONTROL) or 4 (USER_DEFINED)
+    std::unordered_map<std::string, int32_t> token_to_id;
+    std::unordered_map<std::string, int32_t> merge_ranks;
+    int32_t bos_id = -1;
+    int32_t eos_id = -1;
+    bool    is_byte_level = true;
+
+    void init_from_vocab(std::vector<std::string> tokens,
+                         std::vector<std::string> merges,
+                         int32_t bos, int32_t eos, bool byte_level,
+                         std::vector<uint8_t> special_flags = {});
+
+    std::vector<int32_t> encode(const std::string & text, bool add_special = false, bool parse_special = true) const;
+    int32_t              find_token_id(const std::string & tok) const;
+    std::string          decode_token(int32_t id) const;
+    std::string          decode(const std::vector<int32_t> & ids) const;
+};
+
+class GgufFile {
+public:
+    GgufFile() = default;
+    ~GgufFile();
+    GgufFile(const GgufFile &) = delete;
+    GgufFile & operator=(const GgufFile &) = delete;
+
+    bool open(const std::string & path, bool use_mmap = true);
+    void close();
+
+    const ModelConfig &     config() const { return cfg_; }
+    const SimpleTokenizer & tokenizer() const { return tok_; }
+    const std::string &     path() const { return path_; }
+    int                     fd() const { return fd_; }
+    uint64_t                data_offset() const { return data_offset_; }
+    size_t                  file_size() const { return file_size_; }
+
+    const GgufTensorInfo *  find_tensor(const std::string & name) const;
+    const std::vector<GgufTensorInfo> & tensors() const { return tensors_; }
+
+    // Returns pointer into mmap if mapped, or reads into caller buffer via pread.
+    const void * mapped_ptr(const GgufTensorInfo & ti) const;
+    bool         read_slice(uint64_t abs_off, void * dst, size_t nbytes) const;
+
+private:
+    std::string path_;
+    int         fd_          = -1;
+    void *      mmap_base_   = nullptr;
+    size_t      file_size_   = 0;
+    uint64_t    data_offset_ = 0;
+
+    ModelConfig     cfg_;
+    SimpleTokenizer tok_;
+    std::vector<GgufTensorInfo>             tensors_;
+    std::unordered_map<std::string, size_t> tensor_index_;
+};
+
+} // namespace rocmfpx

@@ -1,0 +1,327 @@
+#pragma once
+
+#include "types.hpp"
+
+#include <hip/hip_runtime.h>
+#include <rocblas/rocblas.h>
+
+#include <cstdint>
+
+namespace rocmfpx {
+
+// Reusable per-GPU kernel workspace (dequant BF16 staging, rocBLAS handle, MoE sorting scratch).
+struct KernelContext {
+    int             device_id         = 0;
+    rocblas_handle  blas              = nullptr;
+    uint16_t *      bf16_weight_buf   = nullptr; // Reusable BF16 scratch for streaming prefill GEMM
+    size_t          bf16_weight_elems = 0;
+    uint16_t *      bf16_act_buf      = nullptr; // Reusable BF16 activation scratch
+    size_t          bf16_act_elems    = 0;
+    float *         fwht_buf          = nullptr; // Reusable rotated activation scratch
+    size_t          fwht_elems        = 0;
+    int32_t *       q8_x_qs           = nullptr; // Q8_1 quantized activation int8x4 buffer [max_act / 4]
+    float *         q8_x_d            = nullptr; // Q8_1 per-32-elem scales [max_act / 32]
+    int32_t *       moe_tile_desc     = nullptr; // [max_tiles * 3]: (expert_id, entry_start, count<=4)
+    int32_t *       moe_tile_desc_host = nullptr;
+    size_t          moe_max_tiles     = 0;
+
+    // Split-KV FlashAttention decode scratch (max_heads * max_T * 8 splits)
+    float *         fa_split_m        = nullptr;
+    float *         fa_split_l        = nullptr;
+    float *         fa_split_o        = nullptr;
+    int32_t *       moe_batch_eids    = nullptr; // [512] active expert IDs for batched BF16 dequant
+    int32_t *       moe_batch_eids_h  = nullptr;
+    void **         moe_ptr_A_d       = nullptr; // [64] device pointer arrays for rocblas_gemm_batched_ex
+    void **         moe_ptr_B_d       = nullptr;
+    void **         moe_ptr_C_d       = nullptr;
+    void **         moe_ptr_A_h       = nullptr;
+    void **         moe_ptr_B_h       = nullptr;
+    void **         moe_ptr_C_h       = nullptr;
+    int32_t *       moe_batch_meta_d  = nullptr; // [64 * 2]: (off, c_e) for padded pack/unpack
+    int32_t *       moe_batch_meta_h  = nullptr;
+
+    // MoE grouped-GEMM prefill & fused-decode scratch
+    int32_t *       moe_topk_ids      = nullptr; // [max_tokens * max_k]
+    float *         moe_topk_weights  = nullptr; // [max_tokens * max_k]
+    int32_t *       moe_expert_counts = nullptr; // [max_experts]
+    int32_t *       moe_expert_offs   = nullptr; // [max_experts + 1]
+    int32_t *       moe_sorted_idx    = nullptr; // [max_tokens * max_k] (packed tok*k + slot)
+    int32_t *       moe_inv_idx       = nullptr; // [max_tokens * max_k] (tok*k + slot -> sorted_entry, zero-atomic!)
+    float *         d_splitk_buf      = nullptr; // [16 * 8192] zero-memset Split-K partial sums (512 KB in L3!)
+    float *         moe_gathered_x    = nullptr; // [max_tokens * max_k * d_model]
+    float *         moe_inter_gate    = nullptr; // [max_tokens * max_k * d_ff_exp]
+    float *         moe_inter_up      = nullptr; // [max_tokens * max_k * d_ff_exp]
+    float *         moe_inter_out     = nullptr; // [max_tokens * max_k * d_model]
+    int32_t *       moe_counts_host   = nullptr; // pinned host copy of counts for active-expert dispatch
+    int32_t *       moe_offs_host     = nullptr; // pinned host copy of offsets
+    void *          moe_stage_g       = nullptr; // per-expert Tier-1 HOST_RAM DMA staging (gate)
+    void *          moe_stage_u       = nullptr; // per-expert Tier-1 HOST_RAM DMA staging (up)
+    void *          moe_stage_d       = nullptr; // per-expert Tier-1 HOST_RAM DMA staging (down)
+    size_t          moe_stage_bytes   = 0;
+
+    bool init(int dev, size_t max_weight_elems, size_t max_act_elems, hipStream_t stream);
+    bool init_moe(int max_tokens, int max_experts, int max_k, int d_model, int d_ff_exp);
+    void destroy();
+};
+
+// 1. High-bandwidth ROCmFPX / ROCmTrellis -> BF16 stream dequantizer (supports raw & AMD_TILE16_SWIZ).
+void launch_dequant_to_bf16(const void * src, uint16_t * dst_bf16,
+                            TensorType type, WeightLayout layout,
+                            int64_t n_rows, int64_t n_cols, hipStream_t stream);
+
+// 2. F32 <-> BF16 / Q8_0 packed conversion & sum (47% less PCIe P2P traffic than BF16!).
+void launch_f32_to_bf16(const float * src, uint16_t * dst, int64_t n, hipStream_t stream);
+void launch_bf16_to_f32(const uint16_t * src, float * dst, int64_t n, hipStream_t stream);
+void launch_add_bf16_f32acc(const uint16_t * a, const uint16_t * b, uint16_t * dst, int64_t n, hipStream_t stream);
+void launch_f32_to_q8_packed(const float * src, uint8_t * dst_q8, int64_t n, hipStream_t stream);
+void launch_q8_packed_to_f32(const uint8_t * src_q8, float * dst, int64_t n, hipStream_t stream);
+void launch_add_q8_packed_to_bf16(const uint8_t * a_q8, const uint8_t * b_q8, uint16_t * dst_bf16, int64_t n, hipStream_t stream);
+void launch_add_f32_q8_to_bf16(const float * local_f32, const uint8_t * local_q8, uint16_t * dst_bf16, int64_t n, hipStream_t stream);
+// Direct PCIe-Gen5 Posted-Write 2-GPU Q8 AllGather & ReduceScatter (ZERO PCIe reads, ZERO hipMemcpyPeerAsync!)
+void launch_p2p_q8_push(const float * src_f32, uint8_t * peer_q8,
+                        uint32_t * peer_sig, const uint32_t * d_epoch,
+                        int slot, int64_t n, hipStream_t stream);
+void launch_p2p_wait_unpack_f32(const uint8_t * local_q8, float * dst_f32,
+                                uint32_t * local_sig, const uint32_t * d_epoch,
+                                int slot, int64_t n, hipStream_t stream);
+void launch_p2p_wait_add_f32_q8_to_bf16(const float * local_f32, const uint8_t * local_q8, uint16_t * dst_bf16,
+                                        uint32_t * local_sig, const uint32_t * d_epoch,
+                                        int slot, int64_t n, hipStream_t stream);
+
+// 3. Fused Hadamard-256 FWHT + sign flip (Prism Hadamard-256 input rotation, Wave32 register butterfly).
+void launch_fwht256_f32(const float * x, const int8_t * signs, float * y,
+                        int64_t n_tokens, int64_t dim, hipStream_t stream);
+
+// 4. Unified ROCmFPX Linear Projection: Y[n_tokens, M] = X[n_tokens, K] @ W[M, K]^T
+//    - Automatically applies Hadamard-256 rotation if W.has_hadamard && signs != nullptr.
+//    - T == 1: Preswizzled Wave32 register-direct decode GEMV (zero dequant scratch, max GDDR BW!).
+//    - T >= 2: Stream-dequant W -> BF16 + rocBLAS BF16 WMMA Tensor-Core GEMM (10-18k tok/s prefill!).
+void launch_linear(KernelContext & kctx,
+                   const DeviceTensor & W,
+                   const float * X_f32,
+                   float * Y_f32,
+                   int64_t n_tokens,
+                   const int8_t * hadamard_signs,
+                   hipStream_t stream,
+                   bool accumulate = false,
+                   bool reuse_q8 = false);
+
+// Fused T=1 dual GEMV (e.g. w_k + w_v in ONE launch saturating all 64 CUs!). Returns false to fallback.
+bool launch_linear_pair_t1(KernelContext & kctx,
+                           const DeviceTensor & W1, const DeviceTensor & W2,
+                           const float * X_f32, float * Y1, float * Y2,
+                           bool reuse_q8, hipStream_t stream);
+
+// 5. Fused SwiGLU MLP / Gate+Up projection:
+//    Out = SiLU(X @ W_gate^T) * (X @ W_up^T)
+void launch_fused_gate_up_silu(KernelContext & kctx,
+                               const DeviceTensor & W_gate,
+                               const DeviceTensor & W_up,
+                               const float * X_f32,
+                               float * out_f32,
+                               float * scratch_up,
+                               int64_t n_tokens,
+                               const int8_t * hadamard_signs,
+                               hipStream_t stream);
+
+// 6. Token-Sorted Grouped-GEMM MoE (Prefill T >= 16) + Fast Active-Expert MoE (Decode T = 1..15):
+//    Computes Router -> Softmax -> Top-K -> Gate/Up/SiLU -> Down -> Weighted Sum!
+bool launch_moe_ffn(KernelContext & kctx,
+                    const DeviceTensor & W_router,
+                    const DeviceTensor & W_gate_exps,
+                    const DeviceTensor & W_up_exps,
+                    const DeviceTensor & W_down_exps,
+                    const float * X_f32,
+                    float * Y_f32,
+                    int64_t n_tokens,
+                    int n_experts,
+                    int n_expert_used,
+                    const int8_t * hadamard_signs_in,
+                    const int8_t * hadamard_signs_down,
+                    bool norm_topk_prob,
+                    hipStream_t stream,
+                    bool reuse_q8 = false,
+                    const DeviceTensor * W_gate_shexp = nullptr,
+                    const DeviceTensor * W_up_shexp = nullptr,
+                    const DeviceTensor * W_down_shexp = nullptr,
+                    const float * w_router_shexp = nullptr,
+                    const float * exp_probs_b = nullptr,
+                    bool use_sigmoid = false,
+                    float routed_scaling_factor = 1.0f);
+
+// 7. Embedding lookup (supports Q6_K, Q8_0, Q8_0_ROCMFPX, Q4_0_ROCMI4, Q4_T/Q3_T/Q2_T, F16, BF16, F32).
+void launch_embed_lookup(const DeviceTensor & embd, const int32_t * token_ids_dev,
+                         float * out_f32, int64_t n_tokens, hipStream_t stream);
+
+// 8. RMSNorm (supports standard w and Gemma/Qwen3.5/Qwen4-style (1 + w) or pre-baked w).
+void launch_rmsnorm(const float * x, const float * w, float * y,
+                    int64_t n_tokens, int64_t dim, float eps, bool add_one, hipStream_t stream);
+
+// 9. Fused Residual Add + RMSNorm.
+void launch_add_f32(const float * a, const float * b, float * out, int64_t n, hipStream_t stream);
+void launch_mul_silu_f32(const float * gate, const float * up, float * out, int64_t n, hipStream_t stream);
+void launch_mul_sigmoid_f32(const float * x, const float * gate, float * out, int64_t n, hipStream_t stream);
+
+// 10. Split QG [n_tokens, n_head * 2 * head_dim] -> Q [n_tokens, n_head, head_dim] + G [n_tokens, n_head * head_dim].
+void launch_split_qg(const float * qg, float * q, float * g,
+                     int64_t n_tokens, int64_t n_head, int64_t head_dim, hipStream_t stream);
+
+// 11. Per-head RMSNorm + Partial/Full NeoX RoPE + KV Cache write (FP16 KV & Q8_0 per-32 KV).
+void launch_head_rmsnorm(float * x, const float * w,
+                         int64_t n_tokens, int64_t n_heads, int64_t head_dim, float eps, hipStream_t stream);
+void launch_rope_and_kv_store(float * q, float * k, const float * v,
+                              uint16_t * k_cache, uint16_t * v_cache,
+                              int64_t n_tokens, int64_t pos_start,
+                              int64_t n_head, int64_t n_head_kv,
+                              int64_t head_dim, int64_t rope_dim, float freq_base,
+                              int64_t max_seq, hipStream_t stream,
+                              const int32_t * d_pos = nullptr,
+                              const float * q_norm_w = nullptr,
+                              const float * k_norm_w = nullptr,
+                              float norm_eps = 1e-6f);
+void launch_rope_and_kv_store_q8(float * q, float * k, const float * v,
+                                 int8_t * k_q, uint16_t * k_s,
+                                 int8_t * v_q, uint16_t * v_s,
+                                 int64_t n_tokens, int64_t pos_start,
+                                 int64_t n_head, int64_t n_head_kv,
+                                 int64_t head_dim, int64_t rope_dim, float freq_base,
+                                 int64_t max_seq, hipStream_t stream,
+                                 const int32_t * d_pos = nullptr,
+                                 const float * q_norm_w = nullptr,
+                                 const float * k_norm_w = nullptr,
+                                 float norm_eps = 1e-6f);
+
+// 12. FlashAttention-2 (Fused FP16-WMMA prefill + Batched-T Split-KV decode/spec-verify; FP16 & Q8_0 KV).
+void launch_flash_attention(const float * q, const uint16_t * k_cache, const uint16_t * v_cache,
+                            float * out, int64_t n_tokens, int64_t pos_start,
+                            int64_t n_head, int64_t n_head_kv, int64_t head_dim,
+                            int64_t max_seq, float scale, hipStream_t stream,
+                            const int32_t * d_pos = nullptr,
+                            KernelContext * kctx = nullptr);
+void launch_flash_attention_q8(const float * q,
+                               const int8_t * k_q, const uint16_t * k_s,
+                               const int8_t * v_q, const uint16_t * v_s,
+                               float * out, int64_t n_tokens, int64_t pos_start,
+                               int64_t n_head, int64_t n_head_kv, int64_t head_dim,
+                               int64_t max_seq, float scale, hipStream_t stream,
+                               const int32_t * d_pos = nullptr,
+                               KernelContext * kctx = nullptr);
+
+// 13. Gated DeltaNet (GDN) kernels for Qwen3.5 / Qwen3.8 / Qwen4:
+//     - Causal depthwise Conv1D (d_conv=4) + SiLU + rolling conv state update (+ optional step-history snapshots!)
+//     - L2 norm + GDN recurrent state update (+ optional step-history snapshots for zero-replay spec rollback!)
+//     - Gated RMSNorm (RMSNorm(out, ssm_norm) * SiLU/Sigmoid(z))
+void launch_ssm_conv1d_silu(const float * qkv_mixed, const float * conv_w,
+                            float * conv_state, float * conv_out,
+                            int64_t n_tokens, int64_t conv_dim, int64_t d_conv, hipStream_t stream,
+                            float * conv_state_hist = nullptr, int max_hist_steps = 0,
+                            int64_t qkv_stride = 0,
+                            int64_t l2_n_k_heads = 0, int64_t l2_head_dim = 0, float l2_eps = 1e-6f);
+void launch_gdn_gates(const float * alpha, const float * beta,
+                      const float * ssm_dt, const float * ssm_a,
+                      float * out_g, float * out_beta,
+                      int64_t n_tokens, int64_t n_v_heads, hipStream_t stream,
+                      bool interleaved_ba = false);
+// Fused T=1..16 Split-K (SK=16) w_ssm_ba + GDN gates (64 blocks saturating all 64 CUs!).
+bool launch_gdn_ba_gates_t1(KernelContext & kctx, const DeviceTensor & W_ba,
+                            const float * X_norm, const float * ssm_dt, const float * ssm_a,
+                            float * out_g, float * out_beta, int64_t n_v_heads,
+                            bool reuse_q8, hipStream_t stream, int64_t n_tokens = 1);
+void launch_gdn_step(const float * conv_out, const float * g_in, const float * beta_in,
+                     float * ssm_state, float * out,
+                     int64_t n_tokens, int64_t n_k_heads, int64_t n_v_heads,
+                     int64_t head_dim, float eps, hipStream_t stream,
+                     float * ssm_state_hist = nullptr, int max_hist_steps = 0,
+                     KernelContext * kctx = nullptr, bool qk_already_normed = false);
+void launch_gated_rmsnorm(const float * x, const float * w, const float * z, float * out,
+                          int64_t n_tokens, int64_t n_heads, int64_t head_dim, float eps,
+                          bool use_sigmoid_gate, hipStream_t stream,
+                          int64_t z_stride = 0, KernelContext * q8_kctx = nullptr);
+
+// 14. Hyper-Connections (Qwen4 / DeepSeek-V4) + Merged GDN Split + Shared-Expert Gate
+void launch_hc_init(const float * embd, float * res_hc, int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
+void launch_hc_norm(const float * res_hc, const float * w_norm, float * xn,
+                    int64_t n_tokens, int64_t d_model, int hc, float eps, hipStream_t stream);
+void launch_hc_split_silu(const float * lo_inj, float * lo, float * inject,
+                          int64_t n_tokens, int64_t lr_dim, int hc, bool has_inject, hipStream_t stream);
+void launch_hc_pre_mix(const float * xn, const float * gate, float * mixed,
+                       int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
+void launch_hc_combine(float * res_hc, const float * block_out, const float * inject,
+                       int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
+bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
+                        const DeviceTensor & w_norm, const DeviceTensor & w_down, const DeviceTensor & w_up,
+                        bool has_inject, int64_t n_tokens, int64_t d_model, int hc, int64_t lr_dim, float eps,
+                        float * d_hc_xn, float * d_hc_lo_inj, float * d_hc_lo, float * d_hc_inject,
+                        float * d_hc_gate, float * out_mixed, hipStream_t stream,
+                        bool norm_q8_ready = false, bool norm_bf16_ready = false,
+                        uint16_t * out_mixed_bf16 = nullptr);
+// Fused HC Combine + Next Sub-Layer HC RMSNorm -> xn + Q8 (eliminates 80 k_hc_norm_to_q8 launches/tok!).
+bool launch_hc_combine_norm_q8(KernelContext & kctx, float * res_hc, const float * block_out,
+                               const float * inject, const float * w_next_norm, float * next_xn,
+                               int64_t n_tokens, int64_t d_model, int hc, float eps, hipStream_t stream);
+// Fused Prefill HC Combine + Next Sub-Layer HC RMSNorm -> xn_bf16 (eliminates 80 res_hc DRAM passes in prefill!).
+bool launch_hc_combine_norm_bf16(float * res_hc, const float * block_out,
+                                 const float * inject, const float * w_next_norm, uint16_t * next_xn_bf16,
+                                 int64_t n_tokens, int64_t d_model, int hc, float eps, hipStream_t stream,
+                                 const uint16_t * block_out_bf16 = nullptr);
+void launch_hc_combine_bf16_in(float * res_hc, const uint16_t * block_out_bf16, const float * inject,
+                               int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
+// Direct PCIe-P2P 2-GPU Fused AllReduce + HC Combine (+ optional next HC RMSNorm -> xn + Q8) for T=1..16!
+// 100% HIP-Graph capturable across both GPUs via uncached SCOPE_SYS atomic signal flags!
+bool launch_p2p_hc_combine_norm_q8(KernelContext & kctx,
+                                   const float * self_buf, const float * peer_buf,
+                                   uint32_t * self_sig, uint32_t * peer_sig,
+                                   const uint32_t * d_epoch, int slot, int rank,
+                                   float * res_hc, const float * inject,
+                                   const float * w_next_norm, float * next_xn,
+                                   int64_t n_tokens, int64_t d_model, int hc, float eps, hipStream_t stream);
+// Fused T=1..16 Split-K (SK=4) Output Projection + HC Combine (+ optional next HC RMSNorm -> xn + Q8!).
+bool launch_linear_splitk_hc_combine(KernelContext & kctx, const DeviceTensor & W,
+                                     const float * X_f32, float * res_hc, const float * inject,
+                                     int64_t d_model, int hc, bool reuse_q8, hipStream_t stream,
+                                     const float * w_next_norm = nullptr, float * next_xn = nullptr,
+                                     float eps = 1e-6f, int64_t n_tokens = 1,
+                                     const int8_t * hadamard_signs = nullptr);
+// Mega-Fused Shared Expert (Gate+Up Split-K -> Reduce+SiLU+Q8 -> Down*Gate += dst) for T=1..16!
+void launch_shexp_fast(KernelContext & kctx,
+                       const DeviceTensor & W_gate, const DeviceTensor & W_up, const DeviceTensor & W_down,
+                       const float * w_router_shexp, const float * X_norm,
+                       float * scratch_a, float * scratch_b, float * scratch_out,
+                       float * dst_proj_out, int64_t n_tokens,
+                       const int8_t * signs_in, const int8_t * signs_down,
+                       bool add_to_dst, bool reuse_q8, hipStream_t stream);
+void launch_split_qkv_gate(const float * qkvz, float * qkv, float * z,
+                           int64_t n_tokens, int64_t qkv_dim, int64_t z_dim, hipStream_t stream);
+void launch_split_ba(const float * ba, float * beta, float * alpha,
+                     int64_t n_tokens, int64_t n_heads, hipStream_t stream);
+void launch_shexp_gate_add(const float * x_norm, const float * w_gate_shexp,
+                           const float * shexp_out, float * dst,
+                           int64_t n_tokens, int64_t d_model, hipStream_t stream);
+
+// 14b. Per-Layer Embeddings (PLE) Gate + Dilated Causal Conv1D + Residual Add (Qwen4)
+void launch_ple_gate_value(const float * key_n, const float * query_n, const float * value,
+                           float * gated_out, int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
+void launch_ple_conv_silu_add(const float * norm_gated, const float * gated,
+                              const void * conv_w, TensorType conv_w_type,
+                              float * conv_state, float * res_hc,
+                              int64_t n_tokens, int64_t hc_dim, int kern, int dil, hipStream_t stream,
+                              float * conv_state_hist = nullptr, int max_hist_steps = 0);
+
+// 14c. MTP (Multi-Token Prediction) & Fast Draft LM Head Helpers
+void launch_mtp_eh_concat(const float * e_norm, const float * h_norm, float * eh_out,
+                          int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
+void launch_quant_bf16_to_rocmi4_swiz(const uint16_t * src_bf16, uint8_t * dst_swiz,
+                                      int64_t n_rows, int64_t n_cols, hipStream_t stream);
+
+// 15. GPU-resident Argmax & Top-2 (zero full-vocab D2H copy during greedy decode, MTP, & DSpark!).
+void launch_argmax_f32(const float * logits, int32_t * out_ids, float * out_vals,
+                       int64_t n_tokens, int64_t vocab_size, hipStream_t stream,
+                       KernelContext * kctx = nullptr);
+void launch_top2_f32(const float * logits, int32_t * out_ids2, float * out_vals2,
+                     int64_t n_tokens, int64_t vocab_size, hipStream_t stream,
+                     KernelContext * kctx = nullptr);
+// Exact FP32 Cross-Entropy Negative Log-Likelihood per token for built-in Perplexity eval.
+void launch_nll_from_logits_f32(const float * logits, const int32_t * targets, float * out_nll,
+                                int64_t n_tokens, int64_t vocab_size, hipStream_t stream);
+
+} // namespace rocmfpx

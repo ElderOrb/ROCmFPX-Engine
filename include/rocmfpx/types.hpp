@@ -1,0 +1,229 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+namespace rocmfpx {
+
+// Standard GGUF / GGML tensor types including original ROCmFPX & ROCmTrellis formats.
+enum class TensorType : uint32_t {
+    F32               = 0,
+    F16               = 1,
+    Q4_0              = 2,
+    Q8_0              = 8,
+    Q4_K              = 12,
+    Q5_K              = 13,
+    Q6_K              = 14,
+    BF16              = 30,
+    // ROCmFPX native AMD formats (exact ggml_type IDs 100..117)
+    Q4_0_ROCMFP4      = 100,
+    Q4_0_ROCMFP4_FAST = 101,
+    Q6_0_ROCMFPX      = 102,
+    Q8_0_ROCMFPX      = 103,
+    Q3_0_ROCMFPX      = 104,
+    TURBO3_0          = 105,
+    TURBO4_0          = 106,
+    Q4_0_ROCMI4       = 108,
+    Q5_0_ROCMFPX      = 109,
+    Q7_0_ROCMFPX      = 110,
+    Q2_0_ROCMFPX      = 111,
+    Q3_0_ROCMFPX_V2   = 112,
+    Q4_0_ROCMFP4_NL   = 113,
+    Q2_0_ROCME8       = 114,
+    Q2_T_ROCMFPX      = 115,
+    Q3_T_ROCMFPX      = 116,
+    Q4_T_ROCMFPX      = 117,
+    UNKNOWN           = 0xFFFFFFFFu,
+};
+
+struct TypeTraits {
+    const char * name;
+    uint32_t     block_elems;
+    uint32_t     block_bytes;
+    bool         is_rocmfpx;
+    bool         is_trellis;
+    bool         can_preswizzle;
+};
+
+inline TypeTraits get_type_traits(TensorType t) {
+    switch (t) {
+        case TensorType::F32:               return { "F32",               1,   4,   false, false, false };
+        case TensorType::F16:               return { "F16",               1,   2,   false, false, false };
+        case TensorType::BF16:              return { "BF16",              1,   2,   false, false, false };
+        case TensorType::Q4_0:              return { "Q4_0",              32,  18,  false, false, false };
+        case TensorType::Q8_0:              return { "Q8_0",              32,  34,  false, false, false };
+        case TensorType::Q4_K:              return { "Q4_K",              256, 144, false, false, false };
+        case TensorType::Q5_K:              return { "Q5_K",              256, 176, false, false, false };
+        case TensorType::Q6_K:              return { "Q6_K",              256, 210, false, false, false };
+        case TensorType::Q4_0_ROCMFP4:      return { "Q4_0_ROCMFP4",      32,  18,  true,  false, true  };
+        case TensorType::Q4_0_ROCMFP4_FAST: return { "Q4_0_ROCMFP4_FAST", 32,  17,  true,  false, true  };
+        case TensorType::Q2_0_ROCMFPX:      return { "Q2_0_ROCMFPX",      32,  10,  true,  false, false };
+        case TensorType::Q3_0_ROCMFPX:      return { "Q3_0_ROCMFPX",      32,  14,  true,  false, false };
+        case TensorType::Q5_0_ROCMFPX:      return { "Q5_0_ROCMFPX",      32,  22,  true,  false, false };
+        case TensorType::Q6_0_ROCMFPX:      return { "Q6_0_ROCMFPX",      32,  26,  true,  false, false };
+        case TensorType::Q7_0_ROCMFPX:      return { "Q7_0_ROCMFPX",      32,  30,  true,  false, false };
+        case TensorType::Q8_0_ROCMFPX:      return { "Q8_0_ROCMFPX",      32,  33,  true,  false, false };
+        case TensorType::Q4_0_ROCMI4:       return { "Q4_0_ROCMI4",       32,  17,  true,  false, true  };
+        case TensorType::Q3_0_ROCMFPX_V2:   return { "Q3_0_ROCMFPX_V2",   32,  14,  true,  false, false };
+        case TensorType::Q4_0_ROCMFP4_NL:   return { "Q4_0_ROCMFP4_NL",   32,  18,  true,  false, false };
+        case TensorType::Q2_0_ROCME8:       return { "Q2_0_ROCME8",       32,  9,   true,  false, false };
+        case TensorType::Q2_T_ROCMFPX:      return { "Q2_T_ROCMFPX",      256, 68,  true,  true,  true  };
+        case TensorType::Q3_T_ROCMFPX:      return { "Q3_T_ROCMFPX",      256, 100, true,  true,  true  };
+        case TensorType::Q4_T_ROCMFPX:      return { "Q4_T_ROCMFPX",      256, 132, true,  true,  true  };
+        default:                            return { "UNKNOWN",           1,   1,   false, false, false };
+    }
+}
+
+inline size_t row_nbytes(TensorType t, int64_t ne0) {
+    const auto tr = get_type_traits(t);
+    return (size_t) ((ne0 / tr.block_elems) * tr.block_bytes);
+}
+
+// ROCmTrellis 14-bit pure-integer hash codebook constants (exact match with ROCmFPX GGUFs).
+static constexpr uint32_t TRELLIS_QK      = 256u;
+static constexpr uint32_t TRELLIS_L       = 14u;
+static constexpr uint32_t TRELLIS_MASK    = (1u << TRELLIS_L) - 1u;
+static constexpr uint32_t TRELLIS_MUL_C   = 0x625F3B4Fu;
+static constexpr uint32_t TRELLIS_MUL_LO  = 0x005F3B4Fu;
+static constexpr uint32_t TRELLIS_MUL_HI  = 0x62u;
+
+// Host-side FP16 -> FP32 exact conversion.
+inline float fp16_to_f32_host(uint16_t h) {
+    const uint32_t sign = ((uint32_t) h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t man  = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = man;
+            int e = -14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (man << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline float bf16_to_f32_host(uint16_t b) {
+    uint32_t bits = (uint32_t) b << 16;
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline uint16_t f32_to_bf16_host(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t) (u >> 16);
+}
+
+inline float ue4m3_to_f32_host(uint8_t x) {
+    const uint32_t u = x < 0x7Fu ? (uint32_t) x : 0u;
+    const bool sub = u < 8u;
+    const uint32_t bits = (u << 20) + ((sub ? 120u : 119u) << 23);
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return sub ? (f - (1.0f / 128.0f)) : f;
+}
+
+inline int8_t trellis_decode_i8_host(uint32_t state14) {
+    const uint32_t u = (state14 & TRELLIS_MASK) * TRELLIS_MUL_C;
+    const uint32_t bs = (u & 0xFFu) + ((u >> 8) & 0xFFu) + ((u >> 16) & 0xFFu) + ((u >> 24) & 0xFFu);
+    return (int8_t) ((int32_t) ((bs + 3u) >> 2) - 128);
+}
+
+// Host-side exact Q8_0_ROCMFPX (32 int8 qs + 1B UE4M3 scale = 33B) dequantizer.
+inline void dequant_q8_0_rocmfpx_row_host(const uint8_t * src, float * dst, int64_t n_elems) {
+    const int64_t nb = n_elems / 32;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const uint8_t * blk = src + ib * 33;
+        const float d = ue4m3_to_f32_host(blk[32]);
+        const int8_t * qs = (const int8_t *) blk;
+        float * y = dst + ib * 32;
+        for (int j = 0; j < 32; ++j) y[j] = d * (float) qs[j];
+    }
+}
+
+// Host-side exact Q3_0_ROCMFPX (block_rocmfp3: 32 elems = 12B packed 3-bit codes + 2B UE4M3 scales) dequantizer.
+inline void dequant_q3_0_rocmfpx_row_host(const uint8_t * src, float * dst, int64_t n_elems) {
+    static constexpr float mag[4] = { 0.0f, 1.0f, 2.0f, 4.0f };
+    const int64_t nb = n_elems / 32;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const uint8_t * qs = src + ib * 14;
+        const float s0 = ue4m3_to_f32_host(qs[12]);
+        const float s1 = ue4m3_to_f32_host(qs[13]);
+        uint8_t c[32];
+        for (int g = 0; g < 4; ++g) {
+            const uint8_t * p = qs + g * 3;
+            uint8_t * o = c + g * 8;
+            o[0] =  p[0]       & 7u;
+            o[1] = (p[0] >> 3) & 7u;
+            o[2] = ((p[0] >> 6) & 3u) | ((p[1] & 1u) << 2);
+            o[3] = (p[1] >> 1) & 7u;
+            o[4] = (p[1] >> 4) & 7u;
+            o[5] = ((p[1] >> 7) & 1u) | ((p[2] & 3u) << 1);
+            o[6] = (p[2] >> 2) & 7u;
+            o[7] = (p[2] >> 5) & 7u;
+        }
+        float * y = dst + ib * 32;
+        for (int j = 0; j < 16; ++j) {
+            const float v0 = mag[c[j] & 3u];
+            y[j] = ((c[j] & 4u) ? -v0 : v0) * s0;
+            const float v1 = mag[c[j + 16] & 3u];
+            y[j + 16] = ((c[j + 16] & 4u) ? -v1 : v1) * s1;
+        }
+    }
+}
+
+// Memory residency tiers for 3-tier hybrid VRAM + Pinned Host RAM + NVMe SSD execution.
+enum class MemoryTier : uint8_t {
+    VRAM       = 0, // Resident on GPU HBM/GDDR (optionally preswizzled for RDNA4/CDNA WMMA/MFMA)
+    HOST_RAM   = 1, // Pinned host memory (hipHostMalloc) streamed via async DMA
+    SSD_CACHE  = 2, // Lazy NVMe SSD file backing with pinned LRU host cache (e.g. PLE, cold experts)
+};
+
+// Parallelism strategy across AMD GPUs.
+enum class ParallelMode : uint8_t {
+    SINGLE_GPU      = 0,
+    TENSOR_PARALLEL = 1, // RCCL AllReduce per attention/FFN block
+    LAYER_PARALLEL  = 2, // Pipeline split by layer across GPUs
+};
+
+// Load-time weight layout descriptor.
+// Preswizzled layout packs 16 consecutive rows per K-block together in column-major
+// tile order [k_block][row_in_tile(16)][word_in_block] so every wave32 coalesces 100%.
+enum class WeightLayout : uint8_t {
+    GGUF_ROW_MAJOR   = 0,
+    AMD_TILE16_SWIZ  = 1,
+};
+
+struct DeviceTensor {
+    void *       ptr        = nullptr; // GPU pointer (VRAM), host pinned pointer (HOST_RAM), or nullptr (SSD_CACHE)
+    TensorType   type       = TensorType::UNKNOWN;
+    WeightLayout layout     = WeightLayout::GGUF_ROW_MAJOR;
+    MemoryTier   tier       = MemoryTier::VRAM;
+    int          device_id  = 0;
+    int64_t      ne[4]      = { 1, 1, 1, 1 }; // ne[0]=K (innermost), ne[1]=M (rows), ne[2]=experts/batch, ne[3]=1
+    size_t       nbytes     = 0;
+    uint64_t     file_off   = 0; // absolute byte offset in GGUF file (for SSD_CACHE / on-demand streaming)
+    bool         has_hadamard = false; // requires input Hadamard-256 FWHT + sign flip before GEMM
+    float        tensor_scale = 1.0f;  // companion *.scale scalar (ROCmFPX / ROCmTrellis per-tensor scale)
+    const float *  expert_scales_host = nullptr; // companion *.scale[n_experts] for MoE experts
+    const float *  expert_scales_dev  = nullptr; // GPU copy of *.scale[n_experts] for zero-sync GPU MoE decode
+    const int8_t * hadamard_signs_dev = nullptr; // exact per-tensor (possibly TP-sliced) sign vector on GPU
+};
+
+} // namespace rocmfpx

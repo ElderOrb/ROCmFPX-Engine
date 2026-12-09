@@ -1,0 +1,398 @@
+#pragma once
+
+#include "comm.hpp"
+#include "gguf.hpp"
+#include "kernels.hpp"
+#include "memory.hpp"
+#include "speculative.hpp"
+#include "types.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace rocmfpx {
+
+enum class KvCacheType {
+    F16  = 0,
+    Q8_0 = 1,
+};
+
+struct EngineOptions {
+    std::string      model_path;
+    std::string      draft_model_path; // Optional standalone MTP / DFlash / DFlash2 GGUF
+    MemoryPolicy     mem;
+    SpecConfig       spec;
+    int              max_seq_len      = 4096; // <= 0 uses model native context_length
+    int              max_batch_tokens = 2048;
+    KvCacheType      kv_type          = KvCacheType::F16;
+    bool             kv_type_auto     = true;
+    bool             use_hip_graphs   = true;
+    bool             verbose          = false;
+};
+
+struct LayerWeights {
+    bool is_recurrent = false;
+    bool is_moe       = false;
+    int  owner_rank   = 0; // For LAYER_PARALLEL
+
+    DeviceTensor attn_norm;
+    DeviceTensor post_attn_norm;
+
+    // Standard full-attention weights
+    DeviceTensor w_q;
+    DeviceTensor w_k;
+    DeviceTensor w_v;
+    DeviceTensor w_o;
+    DeviceTensor q_norm;
+    DeviceTensor k_norm;
+
+    // Hyper-Connection weights (Qwen4 / DeepSeek-V4, hc_count > 1)
+    DeviceTensor hc_attn_norm;
+    DeviceTensor hc_attn_down_inject;
+    DeviceTensor hc_attn_up;
+    DeviceTensor hc_ffn_norm;
+    DeviceTensor hc_ffn_down_inject;
+    DeviceTensor hc_ffn_up;
+
+    // Gated DeltaNet (GDN) recurrent attention weights (Qwen3.5 / Qwen3.8 / Qwen4)
+    DeviceTensor w_qkv_gate; // merged QKV+Z (Qwen4)
+    DeviceTensor w_qkv;
+    DeviceTensor w_attn_gate;
+    DeviceTensor w_ssm_ba;   // merged beta+alpha (Qwen4)
+    DeviceTensor w_ssm_alpha;
+    DeviceTensor w_ssm_beta;
+    DeviceTensor ssm_conv1d;
+    DeviceTensor ssm_dt;
+    DeviceTensor ssm_a;
+    DeviceTensor ssm_norm;
+    DeviceTensor w_ssm_out;
+
+    // Dense FFN weights
+    DeviceTensor w_ffn_gate;
+    DeviceTensor w_ffn_up;
+    DeviceTensor w_ffn_down;
+
+    // MoE FFN weights (Qwen4 / Qwen3.8 / DeepSeek / Mixtral / MiniCPM5)
+    DeviceTensor w_router;
+    DeviceTensor exp_probs_b;
+    DeviceTensor w_gate_exps;
+    DeviceTensor w_up_exps;
+    DeviceTensor w_down_exps;
+    DeviceTensor w_gate_shexp;
+    DeviceTensor w_up_shexp;
+    DeviceTensor w_down_shexp;
+    DeviceTensor w_router_shexp;
+
+    // Optional Per-Layer Embedding (PLE) weights (e.g., Qwen4 layer 1)
+    bool         has_ple = false;
+    DeviceTensor ple_key;
+    DeviceTensor ple_value;
+    DeviceTensor ple_norm_key;
+    DeviceTensor ple_norm_query;
+    DeviceTensor ple_norm_conv;
+    DeviceTensor ple_conv1d;
+};
+
+// Per-GPU shard state (1 instance for single GPU, 2 instances for dual-GPU RCCL TP!).
+struct RankState {
+    int           rank      = 0;
+    int           device_id = 0;
+    KernelContext kctx;
+
+    DeviceTensor  tok_embd;
+    DeviceTensor  output_norm;
+    DeviceTensor  output_hc_norm;
+    DeviceTensor  output_hc_down;
+    DeviceTensor  output_hc_up;
+    DeviceTensor  lm_head;
+
+    std::vector<LayerWeights> layers;
+    std::unordered_map<uint32_t, int8_t *> hadamard_signs_dev;
+
+    // Activation buffers (sized for max_batch_tokens)
+    float * d_x         = nullptr; // [T, n_embd]
+    float * d_res_hc    = nullptr; // [T, hc * n_embd] (when hc > 1)
+    float * d_hc_xn     = nullptr; // [T, hc * n_embd]
+    float * d_hc_gate   = nullptr; // [T, hc * n_embd]
+    float * d_hc_lo_inj = nullptr; // [T, hc_lr + hc]
+    float * d_hc_lo     = nullptr; // [T, hc_lr]
+    float * d_hc_inject = nullptr; // [T, hc]
+    float * d_norm      = nullptr; // [T, n_embd]
+    float * d_qkvz_raw  = nullptr; // [T, qkv + z] (for merged attn_qkv_gate)
+    float * d_ba_raw    = nullptr; // [T, 2 * n_v_heads] (for merged ssm_beta_alpha)
+    float * d_qkv_full  = nullptr; // [T, max_qkv_dim]
+    float * d_q         = nullptr; // [T, n_head_local * head_dim]
+    float * d_k         = nullptr; // [T, n_head_kv_local * head_dim]
+    float * d_v         = nullptr; // [T, n_head_kv_local * head_dim]
+    float * d_gate_attn = nullptr; // [T, n_head_local * head_dim]
+    float * d_attn_out  = nullptr; // [T, max(n_head_local*head_dim, ssm_inner_local)]
+    float * d_proj_out  = nullptr; // [T, n_embd]
+    float * d_ffn_a     = nullptr; // [T, n_ff_local]
+    float * d_ffn_b     = nullptr; // [T, n_ff_local]
+    float * d_shexp_a   = nullptr; // [T, n_ff_shexp]
+    float * d_shexp_b   = nullptr; // [T, n_ff_shexp]
+    float * d_shexp_out = nullptr; // [T, n_embd]
+    float * d_logits    = nullptr; // [max_verify_T, n_vocab]
+    int32_t * d_tok_ids = nullptr; // [max_batch_tokens]
+    int32_t * d_pos     = nullptr; // [1] device position scalar for zero-recapture HIP Graphs!
+    int32_t * d_argmax_id  = nullptr; // [max_verify_T]
+    float *   d_argmax_val = nullptr; // [max_verify_T]
+
+    // Full-model HIP Graph cache for T=1 decode & T=2..16 speculative verification!
+    hipGraphExec_t graph_exec_t1          = nullptr;
+    bool           graph_t1_tried         = false;
+    hipGraphExec_t graph_exec_verify[17]  = {};
+    bool           graph_verify_tried[17] = {};
+    int            graph_verify_hits[17]  = {};
+    hipGraphExec_t graph_exec_mtp_t1      = nullptr;
+    bool           graph_mtp_t1_tried     = false;
+    int32_t *      d_mtp_pos              = nullptr; // [1] device pos scalar for MTP HIP Graph
+    float *        d_mtp_h_in_fixed       = nullptr; // [hc * n_embd] fixed input for MTP HIP Graph
+    float *        d_mtp_h_out_fixed      = nullptr; // [hc * n_embd] fixed output for MTP HIP Graph
+
+    // Direct PCIe-P2P 2-GPU Ping-Pong Buffers + Uncached Atomic Signal Flags (100% HIP-Graph capturable!)
+    float *        d_p2p_buf[2]           = { nullptr, nullptr };
+    uint8_t *      d_p2p_sp_ag            = nullptr; // Dedicated Q8 AllGather buffer (never clobbered by compute!)
+    uint8_t *      d_p2p_sp_rs            = nullptr; // Dedicated Q8 ReduceScatter buffer (never clobbered by HC!)
+    uint32_t *     d_p2p_sig              = nullptr; // [512] uncached SCOPE_SYS flags
+    uint32_t *     d_p2p_epoch            = nullptr; // [1] monotonic pass epoch scalar
+    hipEvent_t     p2p_ev_wr              = nullptr; // GPU-side P2P write-ready event (zero CPU sync!)
+    hipEvent_t     p2p_ev_rd              = nullptr; // GPU-side P2P read-done event (zero CPU sync!)
+    hipEvent_t     ple_ev                 = nullptr; // GPU-side async PLE H2D ready event (overlaps with Layer 0!)
+
+    // GDN scratch buffers
+    float * d_conv_out  = nullptr;
+    float * d_gdn_alpha = nullptr;
+    float * d_gdn_beta  = nullptr;
+    float * d_gdn_g     = nullptr;
+    float * d_gdn_b     = nullptr;
+
+    // PLE scratch & recurrent dilated-conv state (Qwen4)
+    float * d_ple_emb        = nullptr; // [T, ple_n_heads * ple_head_dim]
+    float * d_ple_key        = nullptr; // [T, hc * n_embd]
+    float * d_ple_val        = nullptr; // [T, n_embd]
+    float * d_ple_gated      = nullptr; // [T, hc * n_embd]
+    float * ple_conv_state   = nullptr; // [hc * n_embd * (kern-1) * dil]
+    float * ple_conv_snap    = nullptr;
+    size_t  ple_conv_bytes   = 0;
+
+    // Tier-1 Host RAM staging buffer on VRAM for async DMA overlapped layers
+    void *  d_dma_stage = nullptr;
+    size_t  dma_stage_bytes = 0;
+
+    // KV Cache (FP16 or Q8_0 per-32) for full-attention layers + Conv/SSM state for recurrent layers
+    std::vector<uint16_t *> kv_k;   // FP16 KV (when kv_type == F16)
+    std::vector<uint16_t *> kv_v;
+    std::vector<int8_t *>   kv_k_q; // Q8_0 KV quants [n_head_kv, max_seq, head_dim]
+    std::vector<uint16_t *> kv_k_s; // Q8_0 KV FP16 scales [n_head_kv, max_seq, head_dim/32]
+    std::vector<int8_t *>   kv_v_q;
+    std::vector<uint16_t *> kv_v_s;
+    std::vector<float *>    ssm_conv_state; // [d_conv - 1, conv_dim]
+    std::vector<float *>    ssm_state;      // [n_v_heads, head_dim, head_dim]
+    // Snapshot buffers for ZERO-REPLAY per-step speculative rollback of GDN & PLE states!
+    int                     spec_snap_slots = 0; // up to 16 steps recorded on-the-fly during verify!
+    std::vector<float *>    ssm_conv_snap;       // [spec_snap_slots * conv_dim * (d_conv-1)]
+    std::vector<float *>    ssm_state_snap;      // [spec_snap_slots * n_v_heads * hd * hd]
+
+    // Prefix-cache checkpoint slots (allocated lazily on first server checkpoint save!):
+    // slot 0 = System+Tools prefix, slot 1 = Last Turn's End-of-Prompt (99%+ cache hit across tool turns!)
+    struct PrefixCkptSlot {
+        std::vector<float *> ssm_conv;
+        std::vector<float *> ssm_state;
+        float *              ple_conv    = nullptr;
+        float *              d_h_pending = nullptr;
+    };
+    PrefixCkptSlot          prefix_ckpts[2];
+
+    // Built-in or external blk.40 MTP Neural Draft Head (Rank 0)
+    bool          has_mtp          = false;
+    DeviceTensor  mtp_enorm;
+    DeviceTensor  mtp_hnorm;
+    DeviceTensor  mtp_eh_proj;
+    DeviceTensor  mtp_hc_head_norm;
+    DeviceTensor  mtp_hc_head_down;
+    DeviceTensor  mtp_hc_head_up;
+    DeviceTensor  mtp_lm_head;     // Fast Q4_0_ROCMI4 swizzled draft LM head (~0.45ms!)
+    LayerWeights  mtp_layer;
+    uint16_t *    mtp_kv_k         = nullptr;
+    uint16_t *    mtp_kv_v         = nullptr;
+    int8_t *      mtp_kv_k_q       = nullptr;
+    uint16_t *    mtp_kv_k_s       = nullptr;
+    int8_t *      mtp_kv_v_q       = nullptr;
+    uint16_t *    mtp_kv_v_s       = nullptr;
+    float *       d_h_verify       = nullptr; // [max_verify_T, hc * n_embd] saved trunk res_hc
+    float *       d_h_pending      = nullptr; // [hc * n_embd] pending trunk h for next MTP step
+    float *       d_mtp_h_a        = nullptr; // [hc * n_embd]
+    float *       d_mtp_h_b        = nullptr; // [hc * n_embd]
+    float *       d_mtp_enorm      = nullptr; // [max_batch_tokens, n_embd]
+    float *       d_mtp_eh_in      = nullptr; // [max_batch_tokens * hc, 2 * n_embd]
+    float *       d_mtp_hnorm_buf  = nullptr; // [max_batch_tokens * hc, n_embd]
+    int32_t *     d_mtp_top2_id    = nullptr; // [2]
+    float *       d_mtp_top2_val   = nullptr; // [2]
+    int           mtp_kv_pos       = 0;
+
+    // Local dimensions for Tensor Parallelism
+    int     n_head_local         = 0;
+    int     n_head_kv_local      = 0;
+    int     n_ff_local           = 0;
+    int     ssm_inner_local      = 0;
+    int     ssm_k_heads_local    = 0;
+    int     ssm_v_heads_local    = 0;
+    int64_t lm_head_vocab_local  = 0;
+    int64_t lm_head_vocab_offset = 0;
+    bool    tp_gdn_sharded       = false;
+    bool    tp_shexp_sharded     = false;
+    bool    tp_lm_sharded        = false;
+};
+
+struct SamplingParams {
+    float    temperature        = 0.0f; // <= 0 -> exact greedy + full speculative decoding
+    float    top_p              = 1.0f;
+    int      top_k              = 0;
+    float    min_p              = 0.0f;
+    float    repetition_penalty = 1.0f;
+    float    presence_penalty   = 0.0f;
+    float    frequency_penalty  = 0.0f;
+    uint64_t seed               = 0;
+    bool     cache_prompt       = true;
+    std::vector<int32_t>     stop_token_ids;
+    std::vector<std::string> stop_strings;
+};
+
+using StreamTokenCallback = std::function<bool(int32_t token_id, const std::string & piece)>;
+
+struct RunMetrics {
+    int    prompt_tokens        = 0;
+    int    cached_prefix_tokens = 0;
+    int    generated_tokens     = 0;
+    double load_time_ms         = 0.0;
+    double ttft_ms              = 0.0;
+    double prefill_ms           = 0.0;
+    double decode_ms            = 0.0;
+    double prefill_tok_s        = 0.0;
+    double decode_tok_s         = 0.0;
+    std::string finish_reason   = "stop";
+    SpecStats   spec;
+    MemoryStats mem;
+    std::string generated_text;
+    std::vector<int32_t> generated_ids;
+};
+
+class InferenceEngine : public NeuralDraftHook {
+public:
+    InferenceEngine() = default;
+    ~InferenceEngine() override;
+
+    bool load(const EngineOptions & opts);
+    void reset_kv_cache();
+    void reset_ple_cache(bool drop_os_pagecache = false);
+    void set_spec_mode(SpecMode m) { opts_.spec.mode = m; }
+
+    // Forward pass for `tokens` starting at sequence position `pos`.
+    // Populates `out_argmax` (len = tokens.size()) with exact greedy target token IDs!
+    bool forward_tokens(const std::vector<int32_t> & tokens,
+                        int pos,
+                        std::vector<int32_t> & out_argmax,
+                        bool compute_all_logits = false);
+
+    // High-level end-to-end generation with full prefill + pluggable speculative decoding!
+    bool generate(const std::string & prompt, int max_new_tokens, RunMetrics & out);
+
+    // Server/streaming generation with sampling, stop conditions, token callback, and exact multi-turn prefix reuse!
+    bool generate_tokens(const std::vector<int32_t> & prompt_ids,
+                         int max_new_tokens,
+                         const SamplingParams & sp,
+                         RunMetrics & out,
+                         const StreamTokenCallback & on_token = nullptr,
+                         int prefix_ckpt_len = 0);
+
+    int max_seq_len() const { return opts_.max_seq_len; }
+    const EngineOptions & options() const { return opts_; }
+
+    // Pure prefill & decode throughput micro-benchmark (arbitrary prompt len + gen len).
+    bool benchmark_throughput(int prompt_len, int gen_len, RunMetrics & out, bool skip_warmup = false);
+
+    // Built-in exact FP32 WikiText-2 / text perplexity evaluation (supports raw text or pre-tokenized .tok files).
+    bool eval_perplexity(const std::string & path, int n_chunks, int chunk_len,
+                         double & out_ppl, double & out_stderr, double & out_ms, int & out_scored_tokens);
+
+    // Snapshot & restore recurrent GDN/PLE states for exact zero-replay speculative rollback.
+    void snapshot_recurrent_state();
+    void restore_recurrent_state(int step_idx = -1);
+
+    // Built-in / external blk.40 MTP neural draft forward helpers
+    bool has_mtp() const { return !ranks_.empty() && ranks_[0].has_mtp; }
+    bool mtp_forward_batch(const int32_t * token_ids, const float * d_h_seq, int n_tokens, int pos,
+                           bool compute_logits, int32_t * out_top2_id = nullptr, float * out_top2_val = nullptr,
+                           float * d_h_out = nullptr);
+
+    // NeuralDraftHook overrides (MTP / DFlash / DFlash2 / DSpark self-conditioned or external head).
+    bool draft_linear(const std::vector<int32_t> & history, int32_t last_token,
+                      int count, bool greedy,
+                      std::vector<int32_t> & out_tokens, std::vector<float> & out_probs) override;
+    bool draft_block_parallel(const std::vector<int32_t> & history, int32_t last_token,
+                              int block_size, int diffusion_steps,
+                              std::vector<int32_t> & out_tokens, std::vector<float> & out_probs) override;
+    bool draft_tree(const std::vector<int32_t> & history, int32_t last_token,
+                    int max_nodes, int branches,
+                    std::vector<int32_t> & out_tokens, std::vector<int32_t> & out_parents,
+                    std::vector<float> & out_probs) override;
+
+    const ModelConfig &     config() const { return gguf_.config(); }
+    const SimpleTokenizer & tokenizer() const { return gguf_.tokenizer(); }
+    const MemoryStats &     mem_stats() const { return mem_.stats(); }
+    const CommGroup &       comm() const { return comm_; }
+
+private:
+    bool forward_chunk(const int32_t * token_ids, int n_tokens, int pos,
+                       std::vector<int32_t> & out_argmax, bool compute_all_logits);
+    bool copy_logits_row(int row_idx, std::vector<float> & out_logits);
+    bool copy_last_logits(std::vector<float> & out_logits);
+    void save_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens);
+    bool restore_prefix_checkpoint(int slot);
+    void prefetch_ple_for_token(const std::vector<int32_t> & prev_hist, int32_t tok);
+    void start_rank_pool(int n_ranks);
+    void stop_rank_pool();
+    void parallel_ranks(const std::function<void(int)> & fn);
+
+    EngineOptions          opts_;
+    GgufFile               gguf_;
+    GgufFile               draft_gguf_;
+    bool                   has_draft_gguf_ = false;
+    MemoryManager          mem_;
+    CommGroup              comm_;
+    std::vector<RankState> ranks_;
+    SsdRowCache            ple_ssd_cache_;
+    bool                   has_ple_cache_   = false;
+    TensorType             ple_table_type_  = TensorType::UNKNOWN;
+    float                  ple_table_scale_ = 1.0f;
+    float *                ple_host_pinned_ = nullptr; // persistent pinned staging for async PLE H2D
+    size_t                 ple_host_elems_  = 0;
+    std::vector<int32_t>   ple_tok_history_;
+    std::vector<int32_t>   cached_tokens_;
+    std::vector<int32_t>   ckpt_tokens_[2];
+    int                    ckpt_mtp_kv_pos_[2] = { 0, 0 };
+    int                    cur_pos_            = 0;
+    uint32_t               p2p_epoch_      = 0;
+    double                 load_time_ms_   = 0.0;
+
+    // Persistent zero-spawn multi-GPU dispatch pool (prevents MoE host sync from serializing GPUs in prefill!)
+    std::vector<std::thread>             rank_workers_;
+    std::mutex                           rank_mtx_;
+    std::condition_variable              rank_cv_;
+    std::condition_variable              rank_done_cv_;
+    const std::function<void(int)> *     rank_fn_     = nullptr;
+    uint64_t                             rank_gen_    = 0;
+    int                                  rank_active_ = 0;
+    bool                                 rank_stop_   = false;
+};
+
+} // namespace rocmfpx

@@ -1,0 +1,924 @@
+#include "rocmfpx/memory.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+
+namespace rocmfpx {
+
+SsdRowCache::~SsdRowCache() {
+    stop_pool();
+    if (pool_) {
+        (void) hipHostFree(pool_);
+        pool_ = nullptr;
+    }
+}
+
+void SsdRowCache::stop_pool() {
+    if (workers_.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(pool_mtx_);
+        stop_flag_ = true;
+        ++cur_gen_;
+    }
+    pool_cv_.notify_all();
+    for (auto & th : workers_) {
+        if (th.joinable()) th.join();
+    }
+    workers_.clear();
+    stop_flag_ = false;
+}
+
+void SsdRowCache::start_pool(int n_threads) {
+    stop_pool();
+    if (n_threads <= 0) return;
+    workers_.reserve((size_t) n_threads);
+    for (int tw = 0; tw < n_threads; ++tw) {
+        workers_.emplace_back([this, tw, n_threads]() {
+            uint64_t seen_gen = 0;
+            for (;;) {
+                const MissReq * reqs = nullptr;
+                size_t cnt = 0;
+                {
+                    std::unique_lock<std::mutex> lk(pool_mtx_);
+                    pool_cv_.wait(lk, [&]() { return stop_flag_ || cur_gen_ != seen_gen; });
+                    if (stop_flag_) return;
+                    seen_gen = cur_gen_;
+                    reqs = cur_misses_;
+                    cnt  = cur_count_;
+                }
+                const size_t a = cnt * (size_t) tw / (size_t) n_threads;
+                const size_t b = cnt * (size_t) (tw + 1) / (size_t) n_threads;
+                for (size_t j = a; j < b; ++j) {
+                    const off_t off = (off_t) (base_offset_ + reqs[j].row_idx * row_bytes_);
+                    size_t done = 0;
+                    while (done < row_bytes_) {
+                        ssize_t r = ::pread(fd_, reqs[j].dst + done, row_bytes_ - done, off + (off_t) done);
+                        if (r <= 0) break;
+                        done += (size_t) r;
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(pool_mtx_);
+                    if (--active_cnt_ == 0) {
+                        pool_done_cv_.notify_one();
+                    }
+                }
+            }
+        });
+    }
+}
+
+bool SsdRowCache::init(int fd, uint64_t base_offset, size_t row_bytes, size_t max_cache_bytes) {
+    stop_pool();
+    fd_          = fd;
+    base_offset_ = base_offset;
+    row_bytes_   = row_bytes;
+    max_rows_    = row_bytes > 0 ? std::max<size_t>(1, max_cache_bytes / row_bytes) : 0;
+    used_slots_  = 0;
+    hits_        = 0;
+    misses_      = 0;
+    lru_.clear();
+    index_.clear();
+    if (pool_) {
+        (void) hipHostFree(pool_);
+        pool_ = nullptr;
+    }
+    if (max_rows_ == 0) return false;
+    const size_t total_bytes = max_rows_ * row_bytes_;
+    if (hipHostMalloc(&pool_, total_bytes, hipHostMallocDefault) != hipSuccess) {
+        pool_ = nullptr;
+        return false;
+    }
+    index_.reserve(max_rows_ * 2);
+    start_pool(8);
+    return true;
+}
+
+const void * SsdRowCache::get_row(uint64_t row_idx, bool & hit) {
+    auto it = index_.find(row_idx);
+    if (it != index_.end()) {
+        hit = true;
+        ++hits_;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return pool_ + it->second->pool_slot * row_bytes_;
+    }
+
+    hit = false;
+    ++misses_;
+    size_t slot_id = 0;
+    if (used_slots_ < max_rows_) {
+        slot_id = used_slots_++;
+        lru_.push_front({ row_idx, slot_id });
+        index_[row_idx] = lru_.begin();
+    } else {
+        auto last = std::prev(lru_.end());
+        slot_id = last->pool_slot;
+        index_.erase(last->row_idx);
+        last->row_idx = row_idx;
+        lru_.splice(lru_.begin(), lru_, last);
+        index_[row_idx] = lru_.begin();
+    }
+
+    uint8_t * dst = pool_ + slot_id * row_bytes_;
+    const off_t off = (off_t) (base_offset_ + row_idx * row_bytes_);
+    size_t done = 0;
+    while (done < row_bytes_) {
+        ssize_t n = ::pread(fd_, dst + done, row_bytes_ - done, off + (off_t) done);
+        if (n <= 0) break;
+        done += (size_t) n;
+    }
+    return dst;
+}
+
+void SsdRowCache::prefetch_rows(const uint64_t * row_ids, size_t n) {
+    if (fd_ < 0 || row_bytes_ == 0 || n == 0) return;
+    for (size_t i = 0; i < n; ++i) {
+        if (index_.find(row_ids[i]) != index_.end()) continue;
+        const off_t off = (off_t) (base_offset_ + row_ids[i] * row_bytes_);
+        (void) ::posix_fadvise(fd_, off, (off_t) row_bytes_, POSIX_FADV_WILLNEED);
+    }
+}
+
+void SsdRowCache::clear(bool drop_os_pagecache) {
+    lru_.clear();
+    index_.clear();
+    used_slots_ = 0;
+    hits_       = 0;
+    misses_     = 0;
+    if (drop_os_pagecache && fd_ >= 0) {
+        (void) ::posix_fadvise(fd_, (off_t) base_offset_, 0, POSIX_FADV_DONTNEED);
+    }
+}
+
+void SsdRowCache::get_rows_batch(const uint64_t * row_ids, size_t n, const void ** out_ptrs) {
+    if (n == 0) return;
+    std::vector<MissReq> misses;
+    misses.reserve(n);
+
+    // Phase 1: Resolve all LRU hits and allocate pool slots for misses (handles duplicate row_ids in batch!).
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t rid = row_ids[i];
+        auto it = index_.find(rid);
+        if (it != index_.end()) {
+            ++hits_;
+            if (used_slots_ >= max_rows_) {
+                lru_.splice(lru_.begin(), lru_, it->second);
+            }
+            out_ptrs[i] = pool_ + it->second->pool_slot * row_bytes_;
+            continue;
+        }
+        ++misses_;
+        size_t slot_id = 0;
+        if (used_slots_ < max_rows_) {
+            slot_id = used_slots_++;
+            lru_.push_front({ rid, slot_id });
+            index_[rid] = lru_.begin();
+        } else {
+            auto last = std::prev(lru_.end());
+            slot_id = last->pool_slot;
+            index_.erase(last->row_idx);
+            last->row_idx = rid;
+            lru_.splice(lru_.begin(), lru_, last);
+            index_[rid] = lru_.begin();
+        }
+        uint8_t * dst = pool_ + slot_id * row_bytes_;
+        out_ptrs[i] = dst;
+        misses.push_back({ i, rid, dst });
+    }
+
+    if (misses.empty()) return;
+
+    // Phase 2: For decode/spec-verify (<= 512 misses), submit NVMe reads asynchronously via WILLNEED!
+    if (misses.size() <= 512) {
+        for (const auto & m : misses) {
+            const off_t off = (off_t) (base_offset_ + m.row_idx * row_bytes_);
+            (void) ::posix_fadvise(fd_, off, (off_t) row_bytes_, POSIX_FADV_WILLNEED);
+        }
+    }
+
+    // Phase 3: Persistent zero-spawn 8-worker NVMe parallel pread!
+    if (misses.size() >= 8 && !workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(pool_mtx_);
+            cur_misses_ = misses.data();
+            cur_count_  = misses.size();
+            active_cnt_ = (int) workers_.size();
+            ++cur_gen_;
+        }
+        pool_cv_.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(pool_mtx_);
+            pool_done_cv_.wait(lk, [&]() { return active_cnt_ == 0; });
+        }
+    } else {
+        for (const auto & m : misses) {
+            const off_t off = (off_t) (base_offset_ + m.row_idx * row_bytes_);
+            size_t done = 0;
+            while (done < row_bytes_) {
+                ssize_t r = ::pread(fd_, m.dst + done, row_bytes_ - done, off + (off_t) done);
+                if (r <= 0) break;
+                done += (size_t) r;
+            }
+        }
+    }
+}
+
+MemoryManager::~MemoryManager() {
+    release_all();
+}
+
+bool MemoryManager::init(const MemoryPolicy & policy) {
+    release_all();
+    policy_ = policy;
+    stats_  = MemoryStats{};
+
+    const int n_dev = (int) policy_.device_ids.size();
+    compute_streams_.resize(n_dev, nullptr);
+    dma_streams_.resize(n_dev, nullptr);
+
+    for (int r = 0; r < n_dev; ++r) {
+        const int dev = policy_.device_ids[r];
+        if (hipSetDevice(dev) != hipSuccess) {
+            std::fprintf(stderr, "rocmfpx: hipSetDevice(%d) failed\n", dev);
+            return false;
+        }
+        if (hipStreamCreateWithFlags(&compute_streams_[r], hipStreamNonBlocking) != hipSuccess ||
+            hipStreamCreateWithFlags(&dma_streams_[r], hipStreamNonBlocking) != hipSuccess) {
+            return false;
+        }
+        size_t free_b = 0, total_b = 0;
+        (void) hipMemGetInfo(&free_b, &total_b);
+        if (policy_.vram_budget_mb > 0) {
+            vram_limit_per_gpu_[r] = policy_.vram_budget_mb * 1024ull * 1024ull;
+        } else {
+            vram_limit_per_gpu_[r] = (size_t) (double(free_b) * 0.85);
+        }
+    }
+    return true;
+}
+
+void MemoryManager::release_all() {
+    for (auto & p : vram_allocs_) {
+        (void) hipSetDevice(p.first);
+        (void) hipFree(p.second);
+    }
+    vram_allocs_.clear();
+    for (void * p : pinned_allocs_) {
+        (void) hipHostFree(p);
+    }
+    pinned_allocs_.clear();
+    for (size_t r = 0; r < compute_streams_.size(); ++r) {
+        (void) hipSetDevice(policy_.device_ids[r]);
+        if (compute_streams_[r]) (void) hipStreamDestroy(compute_streams_[r]);
+        if (dma_streams_[r]) (void) hipStreamDestroy(dma_streams_[r]);
+    }
+    compute_streams_.clear();
+    dma_streams_.clear();
+}
+
+void * MemoryManager::alloc_vram(int device_id, size_t nbytes) {
+    if (nbytes == 0) return nullptr;
+    if (hipSetDevice(device_id) != hipSuccess) return nullptr;
+    void * p = nullptr;
+    if (hipMalloc(&p, nbytes) != hipSuccess) return nullptr;
+    vram_allocs_.push_back({ device_id, p });
+    for (size_t r = 0; r < policy_.device_ids.size(); ++r) {
+        if (policy_.device_ids[r] == device_id) {
+            stats_.vram_bytes_per_gpu[r] += nbytes;
+            break;
+        }
+    }
+    return p;
+}
+
+void * MemoryManager::alloc_pinned(size_t nbytes) {
+    if (nbytes == 0) return nullptr;
+    void * p = nullptr;
+    if (hipHostMalloc(&p, nbytes, hipHostMallocDefault) != hipSuccess) return nullptr;
+    pinned_allocs_.push_back(p);
+    stats_.host_pinned_bytes += nbytes;
+    return p;
+}
+
+// Load-time AMD tile-16 weight preswizzling for 100% coalesced Wave32 loads.
+// For 4-byte-aligned ROCmTrellis blocks (Q2_T=17, Q3_T=25, Q4_T=33 u32 words per 256 weights):
+//   Raw:      row_r[bk * n_words + w]
+//   Swizzled: tile_t[bk * n_words * 16 + w * 16 + r_in_tile]
+// So 16 consecutive lanes loading word `w` read ONE contiguous 64-byte cacheline!
+void MemoryManager::preswizzle_tile16(const uint8_t * src, uint8_t * dst,
+                                      TensorType type, int64_t n_rows, int64_t n_cols) {
+    const auto tr = get_type_traits(type);
+    const int64_t n_blocks_k = n_cols / tr.block_elems;
+    const size_t  row_bytes  = (size_t) n_blocks_k * tr.block_bytes;
+
+    const int64_t n_tiles = (n_rows + 15) / 16;
+
+    if (tr.is_trellis && (tr.block_bytes % 4 == 0)) {
+        const size_t n_words = tr.block_bytes / 4;
+        const uint32_t * s32 = (const uint32_t *) src;
+        uint32_t *       d32 = (uint32_t *) dst;
+        const size_t row_words = (size_t) n_blocks_k * n_words;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint32_t * dt = d32 + (size_t) t * 16 * row_words;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint32_t * db = dt + (size_t) bk * n_words * 16;
+                for (size_t w = 0; w < n_words; ++w) {
+                    uint32_t * dw = db + w * 16;
+                    for (int r = 0; r < 16; ++r) {
+                        const int64_t rr = t * 16 + r;
+                        dw[r] = (rr < n_rows) ? s32[(size_t) rr * row_words + (size_t) bk * n_words + w] : 0u;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // For byte-packed 17B ROCmI4/ROCmFP4 blocks: group 16 rows per K-block (zero-padding tail rows if n_rows % 16 != 0).
+    if (type == TensorType::Q4_0_ROCMI4 || type == TensorType::Q4_0_ROCMFP4_FAST) {
+        const size_t tile_blk_bytes = 16 * 17;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t * db = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * q32 = (uint32_t *) db;
+                uint8_t *  sc  = db + 256;
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 17;
+                        uint32_t w[4];
+                        std::memcpy(w, sb, 16);
+                        q32[0 * 16 + r] = w[0];
+                        q32[1 * 16 + r] = w[1];
+                        q32[2 * 16 + r] = w[2];
+                        q32[3 * 16 + r] = w[3];
+                        sc[r] = sb[16];
+                    } else {
+                        q32[0 * 16 + r] = 0; q32[1 * 16 + r] = 0; q32[2 * 16 + r] = 0; q32[3 * 16 + r] = 0;
+                        sc[r] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // For Q8_0 (34B = 2B fp16 scale + 32B int8 qs): 16 rows x 1 K-block = 544 bytes (zero-padding tail rows if needed).
+    if (type == TensorType::Q8_0) {
+        const size_t tile_blk_bytes = 16 * 34;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db  = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * q32 = (uint32_t *) db;
+                uint16_t * d16 = (uint16_t *) (db + 512);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 34;
+                        uint16_t d; std::memcpy(&d, sb, 2);
+                        d16[r] = d;
+                        uint32_t w[8]; std::memcpy(w, sb + 2, 32);
+                        for (int k = 0; k < 8; ++k) q32[k * 16 + r] = w[k];
+                    } else {
+                        d16[r] = 0;
+                        for (int k = 0; k < 8; ++k) q32[k * 16 + r] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // For Q6_K (210B): 16 rows x 1 K-block = 3360 bytes (zero-padding tail rows if needed).
+    if (type == TensorType::Q6_K) {
+        const size_t tile_blk_bytes = 16 * 210;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db   = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * ql32 = (uint32_t *) db;
+                uint32_t * qh32 = (uint32_t *) (db + 2048);
+                uint32_t * sc32 = (uint32_t *) (db + 3072);
+                uint16_t * d16  = (uint16_t *) (db + 3328);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 210;
+                        uint32_t ql[32], qh[16], sc[4]; uint16_t d;
+                        std::memcpy(ql, sb,       128);
+                        std::memcpy(qh, sb + 128,  64);
+                        std::memcpy(sc, sb + 192,  16);
+                        std::memcpy(&d, sb + 208,   2);
+                        for (int k = 0; k < 32; ++k) ql32[k * 16 + r] = ql[k];
+                        for (int k = 0; k < 16; ++k) qh32[k * 16 + r] = qh[k];
+                        for (int k = 0; k <  4; ++k) sc32[k * 16 + r] = sc[k];
+                        d16[r] = d;
+                    } else {
+                        for (int k = 0; k < 32; ++k) ql32[k * 16 + r] = 0;
+                        for (int k = 0; k < 16; ++k) qh32[k * 16 + r] = 0;
+                        for (int k = 0; k <  4; ++k) sc32[k * 16 + r] = 0;
+                        d16[r] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    std::memcpy(dst, src, (size_t) n_rows * row_bytes);
+}
+
+void MemoryManager::unswizzle_tile16(const uint8_t * src, uint8_t * dst,
+                                     TensorType type, int64_t n_rows, int64_t n_cols) {
+    const auto tr = get_type_traits(type);
+    const int64_t n_blocks_k = n_cols / tr.block_elems;
+    const size_t  row_bytes  = (size_t) n_blocks_k * tr.block_bytes;
+
+    if (tr.is_trellis && (tr.block_bytes % 4 == 0) && (n_rows % 16 == 0)) {
+        const size_t n_words = tr.block_bytes / 4;
+        const uint32_t * s32 = (const uint32_t *) src;
+        uint32_t *       d32 = (uint32_t *) dst;
+        const size_t row_words = (size_t) n_blocks_k * n_words;
+        for (int64_t t = 0; t < n_rows / 16; ++t) {
+            const uint32_t * st = s32 + (size_t) t * 16 * row_words;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                const uint32_t * sb = st + (size_t) bk * n_words * 16;
+                for (size_t w = 0; w < n_words; ++w) {
+                    const uint32_t * sw = sb + w * 16;
+                    for (int r = 0; r < 16; ++r) {
+                        d32[(size_t) (t * 16 + r) * row_words + (size_t) bk * n_words + w] = sw[r];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if ((type == TensorType::Q4_0_ROCMI4 || type == TensorType::Q4_0_ROCMFP4_FAST) && (n_rows % 16 == 0)) {
+        const size_t tile_blk_bytes = 16 * 17;
+        for (int64_t t = 0; t < n_rows / 16; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                const uint8_t * sb = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * q32 = (const uint32_t *) sb;
+                const uint8_t *  sc  = sb + 256;
+                for (int r = 0; r < 16; ++r) {
+                    uint8_t * db = dst + (size_t) (t * 16 + r) * row_bytes + (size_t) bk * 17;
+                    uint32_t w[4] = { q32[0 * 16 + r], q32[1 * 16 + r], q32[2 * 16 + r], q32[3 * 16 + r] };
+                    std::memcpy(db, w, 16);
+                    db[16] = sc[r];
+                }
+            }
+        }
+        return;
+    }
+
+    // For Q8_0 (34B = 2B fp16 scale + 32B int8 qs): 16 rows x 1 K-block = 544 bytes:
+    //   [0..511]: 8 u32 words x 16 rows (100% 64B coalesced aligned loads!)
+    //   [512..543]: 16 u16 fp16 scales contiguous!
+    if (type == TensorType::Q8_0 && (n_rows % 16 == 0)) {
+        const size_t tile_blk_bytes = 16 * 34;
+        for (int64_t t = 0; t < n_rows / 16; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db  = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * q32 = (uint32_t *) db;
+                uint16_t * d16 = (uint16_t *) (db + 512);
+                for (int r = 0; r < 16; ++r) {
+                    const uint8_t * sb = src + (size_t) (t * 16 + r) * row_bytes + (size_t) bk * 34;
+                    uint16_t d; std::memcpy(&d, sb, 2);
+                    d16[r] = d;
+                    uint32_t w[8]; std::memcpy(w, sb + 2, 32);
+                    for (int k = 0; k < 8; ++k) q32[k * 16 + r] = w[k];
+                }
+            }
+        }
+        return;
+    }
+
+    // For Q6_K (210B = 128B ql + 64B qh + 16B sc + 2B d): 16 rows x 1 K-block = 3360 bytes:
+    //   [0..2047]:    32 u32 ql x 16 rows (100% 64B coalesced!)
+    //   [2048..3071]: 16 u32 qh x 16 rows
+    //   [3072..3327]:  4 u32 sc x 16 rows
+    //   [3328..3359]: 16 u16 d
+    if (type == TensorType::Q6_K && (n_rows % 16 == 0)) {
+        const size_t tile_blk_bytes = 16 * 210;
+        for (int64_t t = 0; t < n_rows / 16; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db   = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * ql32 = (uint32_t *) db;
+                uint32_t * qh32 = (uint32_t *) (db + 2048);
+                uint32_t * sc32 = (uint32_t *) (db + 3072);
+                uint16_t * d16  = (uint16_t *) (db + 3328);
+                for (int r = 0; r < 16; ++r) {
+                    const uint8_t * sb = src + (size_t) (t * 16 + r) * row_bytes + (size_t) bk * 210;
+                    uint32_t ql[32], qh[16], sc[4]; uint16_t d;
+                    std::memcpy(ql, sb,       128);
+                    std::memcpy(qh, sb + 128,  64);
+                    std::memcpy(sc, sb + 192,  16);
+                    std::memcpy(&d, sb + 208,   2);
+                    for (int k = 0; k < 32; ++k) ql32[k * 16 + r] = ql[k];
+                    for (int k = 0; k < 16; ++k) qh32[k * 16 + r] = qh[k];
+                    for (int k = 0; k <  4; ++k) sc32[k * 16 + r] = sc[k];
+                    d16[r] = d;
+                }
+            }
+        }
+        return;
+    }
+
+    std::memcpy(dst, src, (size_t) n_rows * row_bytes);
+}
+
+bool MemoryManager::load_tensor(const GgufFile & file,
+                                const GgufTensorInfo & ti,
+                                int shard_dim,
+                                int rank,
+                                int world_size,
+                                bool allow_preswizzle,
+                                bool force_host_ram,
+                                DeviceTensor & out) {
+    out = DeviceTensor{};
+    out.type         = ti.type;
+    out.device_id    = policy_.device_ids[rank];
+    out.file_off     = ti.abs_offset;
+    out.has_hadamard = file.config().hadamard_weights.count(ti.name) > 0;
+    out.tensor_scale = 1.0f;
+    out.expert_scales_host = nullptr;
+    out.hadamard_signs_dev = nullptr;
+    for (int d = 0; d < 4; ++d) out.ne[d] = ti.ne[d];
+
+    const auto tr = get_type_traits(ti.type);
+
+    // Attach exact per-tensor Hadamard-256 sign vector (with exact TP K-slice if shard_dim == 0).
+    if (out.has_hadamard) {
+        const auto & signs_map = file.config().hadamard_signs;
+        auto sit = signs_map.find((uint32_t) ti.ne[0]);
+        if (sit != signs_map.end()) {
+            const bool k_sharded = (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2 &&
+                                    ((ti.ne[0] / tr.block_elems) % world_size == 0));
+            const size_t s_len = k_sharded ? (size_t) (ti.ne[0] / world_size) : (size_t) ti.ne[0];
+            const size_t s_off = k_sharded ? (size_t) rank * s_len : 0;
+            int8_t * d_s = (int8_t *) alloc_vram(out.device_id, s_len);
+            if (d_s && hipMemcpy(d_s, sit->second.data() + s_off, s_len, hipMemcpyHostToDevice) == hipSuccess) {
+                out.hadamard_signs_dev = d_s;
+            }
+        }
+    }
+
+    // Load companion ROCmFPX / ROCmTrellis *.scale tensor if present (scalar or per-expert).
+    if (ti.name.size() > 7 && ti.name.compare(ti.name.size() - 7, 7, ".weight") == 0) {
+        const std::string sname = ti.name.substr(0, ti.name.size() - 7) + ".scale";
+        if (const auto * sti = file.find_tensor(sname)) {
+            const int64_t n_sc = sti->ne[0] * sti->ne[1] * sti->ne[2] * sti->ne[3];
+            if (n_sc == 1 && sti->type == TensorType::F32) {
+                float sc = 1.0f;
+                if (file.read_slice(sti->abs_offset, &sc, sizeof(float))) {
+                    out.tensor_scale = sc;
+                }
+            } else if (n_sc > 1 && sti->type == TensorType::F32) {
+                float * h_sc = (float *) alloc_pinned((size_t) n_sc * sizeof(float));
+                if (h_sc && file.read_slice(sti->abs_offset, h_sc, (size_t) n_sc * sizeof(float))) {
+                    out.expert_scales_host = h_sc;
+                    float * d_sc = (float *) alloc_vram(out.device_id, (size_t) n_sc * sizeof(float));
+                    if (d_sc && hipMemcpy(d_sc, h_sc, (size_t) n_sc * sizeof(float), hipMemcpyHostToDevice) == hipSuccess) {
+                        out.expert_scales_dev = d_sc;
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep huge per_layer_token_embd on NVMe SSD LRU cache if requested.
+    if (policy_.keep_ple_on_ssd && ti.name.find("per_layer_token_embd") != std::string::npos) {
+        out.tier   = MemoryTier::SSD_CACHE;
+        out.nbytes = ti.nbytes;
+        stats_.ssd_backed_bytes += ti.nbytes;
+        return true;
+    }
+
+    // Compute sharded slice for Tensor Parallelism.
+    std::vector<uint8_t> host_buf;
+    const uint8_t * raw_ptr = nullptr;
+    size_t slice_bytes = ti.nbytes;
+
+    if (world_size > 1 && shard_dim == 1 && ti.n_dims >= 2 && (ti.ne[1] % world_size == 0)) {
+        // Column-parallel output split: slice rows [r0 .. r1) per expert/plane.
+        const int64_t rows_local = ti.ne[1] / world_size;
+        const size_t  rb         = row_nbytes(ti.type, ti.ne[0]);
+        const int64_t n_planes   = ti.ne[2] * ti.ne[3];
+        out.ne[1] = rows_local;
+        slice_bytes = (size_t) n_planes * (size_t) rows_local * rb;
+        host_buf.resize(slice_bytes);
+        for (int64_t p = 0; p < n_planes; ++p) {
+            const uint64_t src_off = ti.abs_offset + ((size_t) p * (size_t) ti.ne[1] + (size_t) rank * (size_t) rows_local) * rb;
+            if (!file.read_slice(src_off, host_buf.data() + (size_t) p * (size_t) rows_local * rb, (size_t) rows_local * rb)) {
+                return false;
+            }
+        }
+        raw_ptr = host_buf.data();
+    } else if (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2 &&
+               ((ti.ne[0] / tr.block_elems) % world_size == 0)) {
+        // Row-parallel input split: slice K-columns [k0 .. k1) per row.
+        const int64_t cols_local = ti.ne[0] / world_size;
+        const size_t  rb_full    = row_nbytes(ti.type, ti.ne[0]);
+        const size_t  rb_local   = row_nbytes(ti.type, cols_local);
+        const int64_t n_rows     = ti.ne[1] * ti.ne[2] * ti.ne[3];
+        out.ne[0] = cols_local;
+        slice_bytes = (size_t) n_rows * rb_local;
+        host_buf.resize(slice_bytes);
+        const uint8_t * mapped = (const uint8_t *) file.mapped_ptr(ti);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            const size_t src_off = (size_t) r * rb_full + (size_t) rank * rb_local;
+            if (mapped) {
+                std::memcpy(host_buf.data() + (size_t) r * rb_local, mapped + src_off, rb_local);
+            } else if (!file.read_slice(ti.abs_offset + src_off, host_buf.data() + (size_t) r * rb_local, rb_local)) {
+                return false;
+            }
+        }
+        raw_ptr = host_buf.data();
+    } else {
+        raw_ptr = (const uint8_t *) file.mapped_ptr(ti);
+        if (!raw_ptr) {
+            host_buf.resize(slice_bytes);
+            if (!file.read_slice(ti.abs_offset, host_buf.data(), slice_bytes)) return false;
+            raw_ptr = host_buf.data();
+        }
+    }
+
+    // Optional load-time AMD Tile-16 weight preswizzling for 2D/3D quantized ROCmFPX, Q8_0, and Q6_K weights.
+    std::vector<uint8_t> swiz_buf;
+    const uint8_t * upload_ptr = raw_ptr;
+    if (allow_preswizzle && policy_.preswizzle_amd &&
+        (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
+         ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
+         ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
+         ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K) &&
+        ((ti.n_dims == 2 && out.ne[1] >= 16) || (ti.n_dims == 3 && (out.ne[1] % 16 == 0)))) {
+        const int64_t n_planes   = out.ne[2] * out.ne[3];
+        const size_t  rb         = row_nbytes(ti.type, out.ne[0]);
+        const int64_t rows_pad   = (out.ne[1] + 15) & ~15ll;
+        const size_t  plane_b_in = (size_t) out.ne[1] * rb;
+        const size_t  plane_b_sw = (size_t) rows_pad  * rb;
+        slice_bytes = (size_t) n_planes * plane_b_sw;
+        swiz_buf.resize(slice_bytes);
+        if (n_planes >= 16) {
+            const int n_thr = (int) std::min<int64_t>(16, n_planes);
+            std::vector<std::thread> workers;
+            workers.reserve((size_t) n_thr);
+            for (int tw = 0; tw < n_thr; ++tw) {
+                const int64_t p0 = n_planes * tw / n_thr;
+                const int64_t p1 = n_planes * (tw + 1) / n_thr;
+                workers.emplace_back([&, p0, p1]() {
+                    for (int64_t p = p0; p < p1; ++p) {
+                        preswizzle_tile16(raw_ptr + (size_t) p * plane_b_in,
+                                          swiz_buf.data() + (size_t) p * plane_b_sw,
+                                          ti.type, out.ne[1], out.ne[0]);
+                    }
+                });
+            }
+            for (auto & th : workers) th.join();
+        } else if (n_planes == 1 && out.ne[1] >= 1024 && (out.ne[1] % 16 == 0)) {
+            const int64_t n_tiles = out.ne[1] / 16;
+            const int n_thr = (int) std::min<int64_t>(16, n_tiles);
+            std::vector<std::thread> workers;
+            workers.reserve((size_t) n_thr);
+            for (int tw = 0; tw < n_thr; ++tw) {
+                const int64_t r0 = (n_tiles * tw / n_thr) * 16;
+                const int64_t r1 = (n_tiles * (tw + 1) / n_thr) * 16;
+                workers.emplace_back([&, r0, r1]() {
+                    if (r1 > r0) {
+                        preswizzle_tile16(raw_ptr + (size_t) r0 * rb,
+                                          swiz_buf.data() + (size_t) r0 * rb,
+                                          ti.type, r1 - r0, out.ne[0]);
+                    }
+                });
+            }
+            for (auto & th : workers) th.join();
+        } else {
+            for (int64_t p = 0; p < n_planes; ++p) {
+                preswizzle_tile16(raw_ptr + (size_t) p * plane_b_in,
+                                  swiz_buf.data() + (size_t) p * plane_b_sw,
+                                  ti.type, out.ne[1], out.ne[0]);
+            }
+        }
+        upload_ptr = swiz_buf.data();
+        out.layout = WeightLayout::AMD_TILE16_SWIZ;
+        ++stats_.preswizzled_tensors;
+    }
+
+    out.nbytes = slice_bytes;
+
+    // Tier selection: Tier 0 VRAM vs Tier 1 Pinned Host RAM overflow.
+    const bool over_vram = (stats_.vram_bytes_per_gpu[rank] + slice_bytes > vram_limit_per_gpu_[rank]);
+    if (force_host_ram || (over_vram && policy_.ram_offload_mb > 0)) {
+        void * hp = alloc_pinned(slice_bytes);
+        if (!hp) return false;
+        std::memcpy(hp, upload_ptr, slice_bytes);
+        out.ptr  = hp;
+        out.tier = MemoryTier::HOST_RAM;
+        return true;
+    }
+
+    void * dp = alloc_vram(out.device_id, slice_bytes);
+    if (!dp) {
+        // Automatic fallback to Tier-1 Pinned Host RAM if VRAM alloc fails.
+        void * hp = alloc_pinned(slice_bytes);
+        if (!hp) return false;
+        std::memcpy(hp, upload_ptr, slice_bytes);
+        out.ptr  = hp;
+        out.tier = MemoryTier::HOST_RAM;
+        return true;
+    }
+    if (hipMemcpy(dp, upload_ptr, slice_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+        return false;
+    }
+    out.ptr  = dp;
+    out.tier = MemoryTier::VRAM;
+    return true;
+}
+
+bool MemoryManager::load_tensor_ranges(const GgufFile & file,
+                                       const GgufTensorInfo & ti,
+                                       int shard_dim,
+                                       const std::vector<std::pair<int64_t, int64_t>> & ranges,
+                                       int rank,
+                                       bool allow_preswizzle,
+                                       bool force_host_ram,
+                                       DeviceTensor & out) {
+    out = DeviceTensor{};
+    out.type         = ti.type;
+    out.device_id    = policy_.device_ids[rank];
+    out.file_off     = ti.abs_offset;
+    out.has_hadamard = file.config().hadamard_weights.count(ti.name) > 0;
+    out.tensor_scale = 1.0f;
+    out.expert_scales_host = nullptr;
+    out.hadamard_signs_dev = nullptr;
+    for (int d = 0; d < 4; ++d) out.ne[d] = ti.ne[d];
+
+    int64_t tot_len = 0;
+    for (const auto & rg : ranges) tot_len += rg.second;
+    if (tot_len <= 0) return false;
+
+    const auto tr = get_type_traits(ti.type);
+
+    // Attach exact per-tensor Hadamard-256 sign vector (gathered by the exact same K ranges if shard_dim == 0!).
+    if (out.has_hadamard) {
+        const auto & signs_map = file.config().hadamard_signs;
+        auto sit = signs_map.find((uint32_t) ti.ne[0]);
+        if (sit != signs_map.end()) {
+            std::vector<int8_t> gathered;
+            if (shard_dim == 0 && ti.n_dims >= 2) {
+                gathered.reserve((size_t) tot_len);
+                for (const auto & rg : ranges) {
+                    const int8_t * sp = sit->second.data() + rg.first;
+                    gathered.insert(gathered.end(), sp, sp + rg.second);
+                }
+            } else {
+                gathered = sit->second;
+            }
+            int8_t * d_s = (int8_t *) alloc_vram(out.device_id, gathered.size());
+            if (d_s && hipMemcpy(d_s, gathered.data(), gathered.size(), hipMemcpyHostToDevice) == hipSuccess) {
+                out.hadamard_signs_dev = d_s;
+            }
+        }
+    }
+
+    // Load companion *.scale tensor if present.
+    if (ti.name.size() > 7 && ti.name.compare(ti.name.size() - 7, 7, ".weight") == 0) {
+        const std::string sname = ti.name.substr(0, ti.name.size() - 7) + ".scale";
+        if (const auto * sti = file.find_tensor(sname)) {
+            const int64_t n_sc = sti->ne[0] * sti->ne[1] * sti->ne[2] * sti->ne[3];
+            if (n_sc == 1 && sti->type == TensorType::F32) {
+                float sc = 1.0f;
+                if (file.read_slice(sti->abs_offset, &sc, sizeof(float))) out.tensor_scale = sc;
+            }
+        }
+    }
+
+    std::vector<uint8_t> host_buf;
+    const uint8_t * mapped = (const uint8_t *) file.mapped_ptr(ti);
+    size_t slice_bytes = 0;
+
+    if (shard_dim == 1 && ti.n_dims == 2) {
+        const size_t rb = row_nbytes(ti.type, ti.ne[0]);
+        out.ne[1] = tot_len;
+        slice_bytes = (size_t) tot_len * rb;
+        host_buf.resize(slice_bytes);
+        size_t dst_off = 0;
+        for (const auto & rg : ranges) {
+            const size_t nbytes_rg = (size_t) rg.second * rb;
+            const size_t src_off   = (size_t) rg.first * rb;
+            if (mapped) {
+                std::memcpy(host_buf.data() + dst_off, mapped + src_off, nbytes_rg);
+            } else if (!file.read_slice(ti.abs_offset + src_off, host_buf.data() + dst_off, nbytes_rg)) {
+                return false;
+            }
+            dst_off += nbytes_rg;
+        }
+    } else if (shard_dim == 0 && ti.n_dims == 1) {
+        const size_t eb = (ti.type == TensorType::F32) ? 4u : 2u;
+        out.ne[0] = tot_len;
+        slice_bytes = (size_t) tot_len * eb;
+        host_buf.resize(slice_bytes);
+        size_t dst_off = 0;
+        for (const auto & rg : ranges) {
+            const size_t nbytes_rg = (size_t) rg.second * eb;
+            const size_t src_off   = (size_t) rg.first * eb;
+            if (mapped) {
+                std::memcpy(host_buf.data() + dst_off, mapped + src_off, nbytes_rg);
+            } else if (!file.read_slice(ti.abs_offset + src_off, host_buf.data() + dst_off, nbytes_rg)) {
+                return false;
+            }
+            dst_off += nbytes_rg;
+        }
+    } else if (shard_dim == 0 && ti.n_dims == 2) {
+        for (const auto & rg : ranges) {
+            if ((rg.first % tr.block_elems != 0) || (rg.second % tr.block_elems != 0)) return false;
+        }
+        const size_t rb_full  = row_nbytes(ti.type, ti.ne[0]);
+        const size_t rb_local = row_nbytes(ti.type, tot_len);
+        const int64_t n_rows  = ti.ne[1];
+        out.ne[0] = tot_len;
+        slice_bytes = (size_t) n_rows * rb_local;
+        host_buf.resize(slice_bytes);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            size_t dst_col = 0;
+            for (const auto & rg : ranges) {
+                const size_t off_b = row_nbytes(ti.type, rg.first);
+                const size_t len_b = row_nbytes(ti.type, rg.second);
+                const size_t src_off = (size_t) r * rb_full + off_b;
+                if (mapped) {
+                    std::memcpy(host_buf.data() + (size_t) r * rb_local + dst_col, mapped + src_off, len_b);
+                } else if (!file.read_slice(ti.abs_offset + src_off, host_buf.data() + (size_t) r * rb_local + dst_col, len_b)) {
+                    return false;
+                }
+                dst_col += len_b;
+            }
+        }
+    } else {
+        return false;
+    }
+
+    // Optional AMD Tile-16 weight preswizzling
+    std::vector<uint8_t> swiz_buf;
+    const uint8_t * upload_ptr = host_buf.data();
+    if (allow_preswizzle && policy_.preswizzle_amd && ti.n_dims == 2 && out.ne[1] >= 16 &&
+        (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
+         ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
+         ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
+         ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K)) {
+        const size_t  rb       = row_nbytes(ti.type, out.ne[0]);
+        const int64_t rows_pad = (out.ne[1] + 15) & ~15ll;
+        slice_bytes = (size_t) rows_pad * rb;
+        swiz_buf.resize(slice_bytes);
+        preswizzle_tile16(host_buf.data(), swiz_buf.data(), ti.type, out.ne[1], out.ne[0]);
+        upload_ptr = swiz_buf.data();
+        out.layout = WeightLayout::AMD_TILE16_SWIZ;
+        ++stats_.preswizzled_tensors;
+    }
+
+    out.nbytes = slice_bytes;
+    const bool over_vram = (stats_.vram_bytes_per_gpu[rank] + slice_bytes > vram_limit_per_gpu_[rank]);
+    if (force_host_ram || (over_vram && policy_.ram_offload_mb > 0)) {
+        void * hp = alloc_pinned(slice_bytes);
+        if (!hp) return false;
+        std::memcpy(hp, upload_ptr, slice_bytes);
+        out.ptr  = hp;
+        out.tier = MemoryTier::HOST_RAM;
+        return true;
+    }
+    void * dp = alloc_vram(out.device_id, slice_bytes);
+    if (!dp) {
+        void * hp = alloc_pinned(slice_bytes);
+        if (!hp) return false;
+        std::memcpy(hp, upload_ptr, slice_bytes);
+        out.ptr  = hp;
+        out.tier = MemoryTier::HOST_RAM;
+        return true;
+    }
+    if (hipMemcpy(dp, upload_ptr, slice_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+    out.ptr  = dp;
+    out.tier = MemoryTier::VRAM;
+    return true;
+}
+
+bool MemoryManager::prefetch_to_vram(const DeviceTensor & src, void * dst_vram, int rank) {
+    if (src.tier != MemoryTier::HOST_RAM || !src.ptr || !dst_vram) return true;
+    if (hipSetDevice(policy_.device_ids[rank]) != hipSuccess) return false;
+    if (hipMemcpyAsync(dst_vram, src.ptr, src.nbytes, hipMemcpyHostToDevice, dma_streams_[rank]) != hipSuccess) {
+        return false;
+    }
+    stats_.dma_prefetch_bytes += src.nbytes;
+    return true;
+}
+
+} // namespace rocmfpx
