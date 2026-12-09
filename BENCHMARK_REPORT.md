@@ -170,5 +170,39 @@ Added native `minicpm5_moe` support (separate full-attention `attn_gate.weight` 
 | **`Q4_0_ROCMI4` (`1×`)** | 4,337.7 / 164.24 tok/s | 4,823.0 / 156.64 tok/s | 3,828.7 / 131.87 tok/s | — | 8.2–8.7 GiB |
 | **`Q4_0_ROCMI4` (`2× TP`, 512K Ctx)** | — | **7,796.4 tok/s** (`ctx=524288`, FP16 KV) | — | — | **11.4 / 11.3 GiB** |
 
+---
+
+## 8. `Qwen3.8-Flash-Next` (`125B-A6B + 51B N-Gram PLE + 4B MTP`, 256K Native Context)
+
+Added native `qwen4exp` support for **Qwen3.8-Flash-Next** (48 layers: 12 × [3× GDN + 1× QSA GQA-12], 512 experts / 10 active + 1 shared with `d_ff_exp = 640`, 4-stream separate Gated Residual / HC with `lr = 320`, `50.35 GiB` NVMe SSD PLE table, `blk.48` MTP, and official **5-layer DFlash2** block-diffusion drafter with grouped dynamic causal convolutions, non-causal sliding-window attention, exact GPU `Top-16` over `248,320` vocab, and mmap'd low-rank bilinear `CandidateSelector`), native `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` Tile-16 preswizzled decode + WMMA prefill + fused Split-K HC + mega-fused shared-expert kernels, and multi-GPU TP sharded-LM-head `--ppl` evaluation.
+
+### 8A. `Qwen3.8-Flash-Next-Q2_0_ROCME8.safetensors` (`82.70 GiB` Disk / `33.5 GiB` Active GPU Weights, 2× R9700 TP)
+
+All `ROCmFPX-Engine` runs used `--devices 1,0 --ctx 8192 --batch 1024 --kv-type f16` (2-rep warm-cache medians; `100%` non-PLE VRAM-resident, `10.6 MiB` Host RAM, `50,354.2 MiB` Tier-2 NVMe SSD PLE) compared directly against `llama.cpp` (`ROCmFPX` branch `sync/upstream-20261208`) on the same dual-R9700 workstation and exact same `Q2_0_ROCME8` quant:
+
+| Workload / Mode | `ROCmFPX-Engine` (Median / Peak) | `llama.cpp` ROCmFPX (`-sm layer` / `RCCL`) | Speedup vs `llama.cpp` | Mean Len / Draft / Verify | VRAM (`GPU[1]` / `GPU[0]`) |
+|---|---:|---:|---:|---:|---:|
+| **Prefill `PP512`** | **`3,151.6 tok/s`** *(162.5 ms TTFT)* | `1,316.2` / `1,500.0 tok/s` | **`2.10×–2.39×`** | — | `18.07 / 17.96 GiB` |
+| **Prefill `PP2048`** | **`3,846.9 tok/s`** *(532.4 ms TTFT)* | `2,134.5` / `1,658.8 tok/s` | **`1.80×–2.32×`** | — | `18.07 / 17.96 GiB` |
+| **Plain Decode (`--spec none`, TG128)** | **`72.19` / `72.81 tok/s`** | `45.13` / `44.11 tok/s` | **`1.61×–1.65×`** | `1.00` / — / `13.7 ms` | `18.07 / 17.96 GiB` |
+| **Real DFlash2 (`B=4`, TG128)** | **`94.63` / `101.10 tok/s`** *(107.34 at 64 tok)* | — | — | `2.67–2.78` / `3.56 ms` / `21.3–25.6 ms` | `19.68 / 18.13 GiB` |
+| **Real DFlash2 (`B=8`, TG128)** | **`95.80` / `99.12 tok/s`** | — | — | `3.12` / `3.90 ms` / `26.6 ms` | `19.91 / 18.36 GiB` |
+| **Hybrid (`B=8`, DFlash2 + N-gram)** | **`136.02` / `136.56 tok/s` (`1.88×`)** | `62.81` (`mtp-I4`) – `67.78` (`mtp-Q8`) | **`2.01×–2.17×`** | **`4.74`** / **`3.48 ms`** / `29.2 ms` | `19.91 / 18.36 GiB` |
+| **`blk.48` MTP (`K=4`, TG128)** | `44.47` / `45.71 tok/s` | `62.81 tok/s` (`d=3`) | — | `2.84` / `6.95 ms` / `54.2 ms` | `20.08 / 18.19 GiB` |
+| **Live `--server` (`ctx=32768`, Hybrid `B=8`)** | **`119.00 tok/s`** *(warm HTTP `/v1/chat/completions`)* | — | — | `68.3 ms` prefill | `20.34 / 18.65 GiB` |
+
+### 8B. Load-Time A/B (`rocmfpx_v1` Pre-Swizzled `.safetensors` vs `.gguf`, `82.70 GiB`, 2× TP)
+
+| Container Format | Repack Throughput | 2× TP Load Time | Speedup |
+|---|---:|---:|---:|
+| **Pre-Swizzled `.safetensors` (`rocmfpx_v1`)** | `1,102 MB/s` (`76.9 s` one-time repack) | **`18.01 s`** *(warm OS cache: **10 s**)* | **`2.62×` faster** (**29.2 s saved**) |
+| **Raw `.gguf`** *(CPU preswizzle on load)* | — | `47.22 s` | baseline |
+
+### 8C. Quality & Self-Test Verification
+- **WikiText-2 Perplexity (`--ppl wiki.test.raw --chunks 32`, 8,192 scored tokens, multi-GPU TP exact FP64 cross-entropy)**: **`11.1498 ± 0.3506`** in `28.9 s` (`Qwen3.8-Flash-Next-Q2_0_ROCME8.safetensors`, pure 2.25-bit `Q2_0_ROCME8` weights).
+- **BF16 KLD Note**: Exact BF16 KL-divergence vs the `330 GiB` 8-shard BF16 reference (`235 GiB` non-PLE weights > `125 GiB` host RAM) has not been measured yet.
+- **8-Test GPU Suite (`test-rocmfpx-engine`)**: `ALL PASS` (`[TEST 1]` `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA, `[TEST 8]` DFlash2 `HC_mean=0.00e+00`, `DynConv=9.54e-07`, `NonCausalAttn=1.50e-07`, `Top16(7x248320)=EXACT`).
+
+
 
 

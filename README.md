@@ -304,21 +304,24 @@ All results below were measured on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 
 
 ---
 
-### C. `Qwen3.8-Flash-Next` (48L Hybrid GDN + Full-Attn GQA-12 + 512E/10A MoE + Separate HC + 50.4 GiB SSD PLE + Real DFlash2 & `blk.48` MTP, 256K Native Context)
+### C. `Qwen3.8-Flash-Next` (125B-A6B + 51B N-Gram PLE + 4B MTP, 48L Hybrid GDN + QSA GQA-12 + 512E/10A MoE + Separate HC, 256K Native Context)
 
-Native pre-swizzled `rocmfpx_v1` `.safetensors` (`Qwen3.8-Flash-Next-Q2_0_ROCME8.safetensors`, `82.70 GiB` total including `50.35 GiB` NVMe SSD PLE, repacked from `.gguf` at **`1,102 MB/s`** in `76.9 s`) paired with the official **5-layer DFlash2** block-diffusion drafter (`1.2 GiB` BF16 + `254 MiB` mmap'd bilinear selector codebooks) or `blk.48` `Q4_0_ROCMI4` MTP (`1.30 GiB`, repacked at `1,034 MB/s`), tested on **2× R9700 TP** (`--devices 1,0 --ctx 8192 --batch 1024 --kv-type f16`, `100%` non-PLE VRAM-resident: `18.1–20.1 GiB` on Rank 0, `18.0–18.4 GiB` on Rank 1, `10.6 MiB` Host RAM):
+Native pre-swizzled `rocmfpx_v1` `.safetensors` (`Qwen3.8-Flash-Next-Q2_0_ROCME8.safetensors`, `82.70 GiB` total = `33.5 GiB` active GPU weights + `50.35 GiB` NVMe SSD PLE, repacked from `.gguf` at **`1,102 MB/s`** in `76.9 s`) paired with the official **5-layer DFlash2** block-diffusion drafter (`1.2 GiB` BF16 + `254 MiB` mmap'd bilinear selector codebooks) or `blk.48` `Q4_0_ROCMI4` MTP (`1.30 GiB`, repacked at `1,034 MB/s`), tested on **2× R9700 TP** (`--devices 1,0 --ctx 8192 --batch 1024 --kv-type f16`, `100%` non-PLE VRAM-resident: `18.1–20.1 GiB` on Rank 0, `18.0–18.4 GiB` on Rank 1, `10.6 MiB` Host RAM):
 
-| Mode / Benchmark (`Qwen3.8-Flash-Next-Q2_0_ROCME8.safetensors`) | Throughput (Median / Peak) | Mean Accepted Len | Draft / Verify Latency | VRAM (`GPU[1]` / `GPU[0]`) |
-|---|---:|---:|---:|---:|
-| **Prefill `PP512` (`--batch 1024`, F16 KV)** | **`3,151.6 tok/s`** (`162.5 ms` TTFT) | — | — | `18.07 / 17.96 GiB` |
-| **Prefill `PP2048` (`--batch 1024`, F16 KV)** | **`3,846.9 tok/s`** (`532.4 ms` TTFT) | — | — | `18.07 / 17.96 GiB` |
-| **Plain Autoregressive (`--spec none`, TG128)** | **`72.19` / `72.81 tok/s`** | `1.00` | `13.7 ms/tok` | `18.07 / 17.96 GiB` |
-| **Real DFlash2 (`--spec dflash2 --block-size 4`, TG128)** | **`94.63` / `101.10 tok/s`** *(107.34 at 64 tok)* | `2.67–2.78` | `3.56–3.70 ms` / `21.3–25.6 ms` | `19.68 / 18.13 GiB` |
-| **Real DFlash2 (`--spec dflash2 --block-size 8`, TG128)** | **`95.80` / `99.12 tok/s`** | `3.12` | `3.90 ms` / `26.6 ms` | `19.91 / 18.36 GiB` |
-| **Hybrid (`--spec hybrid --block-size 8`, DFlash2 + N-gram)** | **`136.02` / `136.56 tok/s` (`1.88×`)** | **`4.74`** | **`3.48 ms`** / `29.2 ms` | `19.91 / 18.36 GiB` |
-| **`blk.48` MTP (`--spec mtp-greedy --draft-len 4`, TG128)** | `44.47` / `45.71 tok/s` | `2.84` | `6.95 ms` / `54.2 ms` | `20.08 / 18.19 GiB` |
+| Mode / Benchmark (`Qwen3.8-Flash-Next-Q2_0_ROCME8.safetensors`) | `ROCmFPX-Engine` (Median / Peak) | `llama.cpp` ROCmFPX *(same 2× R9700)* | Mean Accepted Len | Draft / Verify Latency | VRAM (`GPU[1]` / `GPU[0]`) |
+|---|---:|---:|---:|---:|---:|
+| **Prefill `PP512` (`--batch 1024`, F16 KV)** | **`3,151.6 tok/s`** (`162.5 ms` TTFT) | `1,316.2` (`-sm layer`) / `1,500.0` (`RCCL`) | — | — | `18.07 / 17.96 GiB` |
+| **Prefill `PP2048` (`--batch 1024`, F16 KV)** | **`3,846.9 tok/s`** (`532.4 ms` TTFT) | `2,134.5` (`-sm layer`) / `1,658.8` (`RCCL`) | — | — | `18.07 / 17.96 GiB` |
+| **Plain Autoregressive (`--spec none`, TG128)** | **`72.19` / `72.81 tok/s`** | `45.13` (`-sm layer`) / `44.11` (`RCCL`) | `1.00` | `13.7 ms/tok` | `18.07 / 17.96 GiB` |
+| **Real DFlash2 (`--spec dflash2 --block-size 4`, TG128)** | **`94.63` / `101.10 tok/s`** *(107.34 at 64 tok)* | — | `2.67–2.78` | `3.56–3.70 ms` / `21.3–25.6 ms` | `19.68 / 18.13 GiB` |
+| **Real DFlash2 (`--spec dflash2 --block-size 8`, TG128)** | **`95.80` / `99.12 tok/s`** | — | `3.12` | `3.90 ms` / `26.6 ms` | `19.91 / 18.36 GiB` |
+| **Hybrid (`--spec hybrid --block-size 8`, DFlash2 + N-gram)** | **`136.02` / `136.56 tok/s` (`1.88×`)** | `62.81` (`mtp-I4`) – `67.78` (`mtp-Q8`) | **`4.74`** | **`3.48 ms`** / `29.2 ms` | `19.91 / 18.36 GiB` |
+| **`blk.48` MTP (`--spec mtp-greedy --draft-len 4`, TG128)** | `44.47` / `45.71 tok/s` | `62.81` (`d=3`) | `2.84` | `6.95 ms` / `54.2 ms` | `20.08 / 18.19 GiB` |
 
-- **Pre-Swizzled `.safetensors` (`rocmfpx_v1`) vs `.gguf` Load Time (82.70 GiB, 2× TP)**: **`18.01 s`** vs **`47.22 s`** (**`2.62×` faster startup**, **29.2 s saved** per launch, zero runtime slowdown!).
+- **Speedup vs `llama.cpp` ROCmFPX on the exact same `Q2_0_ROCME8` quant & dual R9700 hardware**: **`2.10×–2.39×`** faster `PP512`, **`1.80×–2.32×`** faster `PP2048`, **`1.61×–1.65×`** faster plain decode, and **`2.01×–2.17×`** faster speculative decode (`136.56` vs `62.81–67.78 tok/s`).
+- **Pre-Swizzled `.safetensors` (`rocmfpx_v1`) vs `.gguf` Load Time (82.70 GiB, 2× TP)**: **`18.01 s`** vs **`47.22 s`** (**`2.62×` faster startup**, **29.2 s saved** per launch; warm OS cache **`~10 s`**).
+- **Quality (`WikiText-2` PPL, 32 chunks / 8,192 scored tokens, multi-GPU TP exact FP64 cross-entropy)**: **`11.1498 ± 0.3506`** (`28.9 s` total; pure 2.25-bit `Q2_0_ROCME8` — exact BF16 KLD requires streaming the 330 GiB BF16 reference from NVMe and is pending).
+- **Live OpenAI Server (`ctx=32768`, `F16` KV, Hybrid DFlash2 `B=8`)**: Verified **`119.00 tok/s`** warm steady-state decode over `/v1/chat/completions` (`68.3 ms` prefill) alongside the live Web Dashboard (`/`).
 - **Self-Test & Kernel Parity**: All 8 GPU self-tests pass (`test-rocmfpx-engine`, including `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA and `[TEST 8]` DFlash2 HC mean `0.00e+00`, dynamic causal conv `9.54e-07`, non-causal sliding attention `1.50e-07`, exact `Top-16` over `248,320` vocab).
 
 ---

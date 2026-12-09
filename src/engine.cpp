@@ -3679,8 +3679,8 @@ bool InferenceEngine::benchmark_throughput(int prompt_len, int gen_len, RunMetri
 
 bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, int chunk_len,
                                       double & out_ppl, double & out_stderr, double & out_ms, int & out_scored_tokens) {
-    if (ranks_.empty() || ranks_[0].tp_lm_sharded) {
-        std::fprintf(stderr, "rocmfpx: eval_perplexity requires unsharded LM head (use single GPU --devices 0)\n");
+    if (ranks_.empty()) {
+        std::fprintf(stderr, "rocmfpx: eval_perplexity requires a loaded model\n");
         return false;
     }
     if (chunk_len < 16 || chunk_len > opts_.max_seq_len) {
@@ -3752,17 +3752,61 @@ bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, in
             batch_tgt.assign(tokens.begin() + base + j + 1, tokens.begin() + base + j + 1 + B);
             if (!forward_tokens(batch_in, j, dummy_arg, /*compute_all_logits=*/true)) return false;
 
-            (void) hipSetDevice(rs0.device_id);
-            (void) hipMemcpyAsync(rs0.d_argmax_id, batch_tgt.data(), (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, st0);
-            launch_nll_from_logits_f32(rs0.d_logits, rs0.d_argmax_id, rs0.d_argmax_val, B, (int64_t) cfg.n_vocab, st0);
-            (void) hipMemcpyAsync(h_nll.data(), rs0.d_argmax_val, (size_t) B * sizeof(float), hipMemcpyDeviceToHost, st0);
-            (void) hipStreamSynchronize(st0);
-
-            for (int b = 0; b < B; ++b) {
-                const double v = (double) h_nll[(size_t) b];
-                sum_nll  += v;
-                sum_nll2 += v * v;
-                ++count;
+            if (!rs0.tp_lm_sharded) {
+                (void) hipSetDevice(rs0.device_id);
+                (void) hipMemcpyAsync(rs0.d_argmax_id, batch_tgt.data(), (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, st0);
+                launch_nll_from_logits_f32(rs0.d_logits, rs0.d_argmax_id, rs0.d_argmax_val, B, (int64_t) cfg.n_vocab, st0);
+                (void) hipMemcpyAsync(h_nll.data(), rs0.d_argmax_val, (size_t) B * sizeof(float), hipMemcpyDeviceToHost, st0);
+                (void) hipStreamSynchronize(st0);
+                for (int b = 0; b < B; ++b) {
+                    const double v = (double) h_nll[(size_t) b];
+                    sum_nll  += v;
+                    sum_nll2 += v * v;
+                    ++count;
+                }
+            } else {
+                const int W = (int) ranks_.size();
+                std::vector<std::vector<float>> shards((size_t) W);
+                for (int r = 0; r < W; ++r) {
+                    RankState & rsr = ranks_[r];
+                    shards[(size_t) r].resize((size_t) B * (size_t) rsr.lm_head_vocab_local);
+                    (void) hipSetDevice(rsr.device_id);
+                    (void) hipMemcpyAsync(shards[(size_t) r].data(), rsr.d_logits,
+                                          shards[(size_t) r].size() * sizeof(float),
+                                          hipMemcpyDeviceToHost, mem_.compute_stream(r));
+                }
+                for (int r = 0; r < W; ++r) {
+                    (void) hipSetDevice(ranks_[r].device_id);
+                    (void) hipStreamSynchronize(mem_.compute_stream(r));
+                }
+                for (int b = 0; b < B; ++b) {
+                    const int32_t tgt = batch_tgt[(size_t) b];
+                    float mx = -1e30f;
+                    float tgt_val = -1e30f;
+                    for (int r = 0; r < W; ++r) {
+                        const int64_t v_off = ranks_[r].lm_head_vocab_offset;
+                        const int64_t v_loc = ranks_[r].lm_head_vocab_local;
+                        const float * row = shards[(size_t) r].data() + (size_t) b * (size_t) v_loc;
+                        for (int64_t i = 0; i < v_loc; ++i) {
+                            if (row[i] > mx) mx = row[i];
+                        }
+                        if (tgt >= v_off && tgt < v_off + v_loc) {
+                            tgt_val = row[tgt - v_off];
+                        }
+                    }
+                    double sum_e = 0.0;
+                    for (int r = 0; r < W; ++r) {
+                        const int64_t v_loc = ranks_[r].lm_head_vocab_local;
+                        const float * row = shards[(size_t) r].data() + (size_t) b * (size_t) v_loc;
+                        for (int64_t i = 0; i < v_loc; ++i) {
+                            sum_e += std::exp((double) (row[i] - mx));
+                        }
+                    }
+                    const double v = (double) (mx - tgt_val) + std::log(sum_e);
+                    sum_nll  += v;
+                    sum_nll2 += v * v;
+                    ++count;
+                }
             }
         }
     }
