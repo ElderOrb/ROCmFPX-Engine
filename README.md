@@ -18,8 +18,9 @@ Zero `llama.cpp`, `vLLM`, `Radiance`, or `TensorFold` runtime dependencies—jus
   - **Native Pre-Swizzled ROCmFPX `.safetensors` (`rocmfpx_v1`)**: stores `AMD_TILE16_SWIZ` weights, Prism Hadamard-256 signs, scales, `ModelConfig`, and tokenizer in a single self-contained `.safetensors` file for **~1.8×–3.5× faster loading** with **100% bit-exact greedy parity** and **zero throughput loss** (direct `mmap -> VRAM` DMA on both single-GPU and dual-GPU TP!).
   - **Standard Hugging Face `.safetensors`** (single file or sharded directory with `config.json` + `tokenizer.json`) AND **full `.gguf` v3 support** untouched.
   - **Standalone `rocmfpx-quantize` CLI**: zero-loss `.gguf -> pre-swizzled .safetensors` repacking (~1.5 GB/s) AND direct BF16/F16/F32 -> `Q4_T_ROCMFPX` / `Q4_0_ROCMI4` / `Q3_T_ROCMFPX` / `Q2_T_ROCMFPX` / `Q8_0` quantization with optional **Prism Hadamard-256** (`--hadamard 256`) on ANY model architecture.
-- **Embedded Web Dashboard, HF Downloader & Drag-and-Drop Quantizer**:
-  - Open `http://127.0.0.1:8095/` whenever `--server` is running: live AMD GPU telemetry cards (VRAM, temp, power, GPU load, arch/UMA badge), interactive chat playground, local models browser, Hugging Face repo inspector & downloader with live progress bar, and drag-and-drop `.safetensors`/`.gguf` quantizer with streaming disk uploads and real-time SSE tensor-by-tensor progress!
+- **Embedded Workstation Web Dashboard, HF Downloader & Drag-and-Drop Quantizer**:
+  - Open `http://127.0.0.1:8095/` whenever `--server` is running: pro dark studio console with SVG radial GPU telemetry rings + rolling load sparklines, streaming Playground with Markdown/code-copy & collapsible `<think>` disclosure, Local Model Vault, Hugging Face Hub downloader, and Drag-and-Drop `.safetensors`/`.gguf` Quantizer Studio with live SSE progress.
+  - **Secure by Default (LAN & Tailscale Only)**: enforces an in-server TCP source-IP allowlist (localhost `127.0.0.0/8`, RFC-1918 LAN `10/8`, `172.16/12`, `192.168/16`, and Tailscale CGNAT `100.64.0.0/10`) plus private-origin CORS/CSRF protection; public internet IPs are blocked with `403 Forbidden` unless `--allow-public` is explicitly passed.
 - **Native ROCmFPX & ROCmTrellis Kernels**: Load-time or on-disk AMD Tile-16 weight preswizzling (`AMD_TILE16_SWIZ`), Wave32 `sudot4`/`sdot4` register-direct decode GEMVs, fused Hadamard-256 FWHT input rotation, and RDNA4 INT8/FP16 WMMA prefill kernels (`src/kernels.hip`).
 - **Single-GPU & Dual-GPU Tensor Parallelism**: Multi-GPU TP over RCCL plus direct PCIe Gen5 P2P fused AllReduce + residual add + RMSNorm/Q8 inside full-model **2-GPU HIP Graphs** (zero CPU launch overhead during decode and speculative verification).
 - **Native Long Context (512K–1M Tokens)**:
@@ -240,7 +241,7 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | `--bench <pp> <tg>` | Pure prefill (`pp`) + decode (`tg`) benchmark |
 | `--reps <N>` | Repeat benchmark/generation `N` times and report median/mean/stdev |
 | `--ppl <file>` | Evaluate FP32 WikiText-2 / text perplexity (`--chunks N`, default `32`) |
-| `--server` | Start OpenAI HTTP/SSE server + Web UI (`--host`, `--port`, `--alias`, `--api-key`, `--model-dir`, `--quantizer`) |
+| `--server` | Start OpenAI HTTP/SSE server + Web UI (`--host`, `--port`, `--alias`, `--api-key`, `--model-dir`, `--quantizer`, `--allow-public`) |
 
 ---
 

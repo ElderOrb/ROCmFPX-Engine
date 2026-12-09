@@ -1256,14 +1256,56 @@ bool send_str(int fd, const std::string & s) {
     return send_all(fd, s.data(), s.size());
 }
 
-void send_json_response(int fd, int status, const char * reason, const std::string & body) {
+bool is_lan_or_tailscale_ipv4(uint32_t ip_h) {
+    // Allow ONLY Loopback (127.0.0.0/8), RFC-1918 LAN (10/8, 172.16/12, 192.168/16),
+    // Tailscale CGNAT (100.64.0.0/10), and link-local (169.254.0.0/16). Block all public internet IPs!
+    if ((ip_h & 0xFF000000u) == 0x7F000000u) return true; // 127.0.0.0/8
+    if ((ip_h & 0xFF000000u) == 0x0A000000u) return true; // 10.0.0.0/8
+    if ((ip_h & 0xFFF00000u) == 0xAC100000u) return true; // 172.16.0.0/12
+    if ((ip_h & 0xFFFF0000u) == 0xC0A80000u) return true; // 192.168.0.0/16
+    if ((ip_h & 0xFFC00000u) == 0x64400000u) return true; // 100.64.0.0/10 (Tailscale)
+    if ((ip_h & 0xFFFF0000u) == 0xA9FE0000u) return true; // 169.254.0.0/16 (link-local)
+    return false;
+}
+
+bool is_private_origin(const std::string & origin) {
+    if (origin.empty()) return true;
+    std::string s = origin;
+    for (char & c : s) c = (char) std::tolower((unsigned char) c);
+    size_t pos = s.find("://");
+    if (pos == std::string::npos) return false;
+    s = s.substr(pos + 3);
+    size_t slash = s.find('/');
+    if (slash != std::string::npos) s.resize(slash);
+    if (!s.empty() && s[0] == '[') {
+        return s.rfind("[::1]", 0) == 0;
+    }
+    size_t colon = s.rfind(':');
+    if (colon != std::string::npos) s.resize(colon);
+    if (s == "localhost" || s == "::1") return true;
+    if (s.size() > 7 && s.compare(s.size() - 7, 7, ".ts.net") == 0) return true;
+    if (s.size() > 6 && s.compare(s.size() - 6, 6, ".local") == 0) return true;
+    in_addr ia{};
+    if (::inet_pton(AF_INET, s.c_str(), &ia) == 1) {
+        return is_lan_or_tailscale_ipv4(ntohl(ia.s_addr));
+    }
+    return false;
+}
+
+void send_json_response(int fd, int status, const char * reason, const std::string & body,
+                        const std::string & cors_origin = std::string()) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
         << "Content-Type: application/json\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Headers: Authorization, Content-Type, X-Filename\r\n"
-        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
+        << "X-Content-Type-Options: nosniff\r\n"
+        << "X-Frame-Options: DENY\r\n";
+    if (!cors_origin.empty()) {
+        oss << "Access-Control-Allow-Origin: " << cors_origin << "\r\n"
+            << "Vary: Origin\r\n"
+            << "Access-Control-Allow-Headers: Authorization, Content-Type, X-Filename\r\n"
+            << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+    }
+    oss << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << body;
     (void) send_str(fd, oss.str());
@@ -1275,6 +1317,8 @@ void send_html_response(int fd, const char * html) {
     oss << "HTTP/1.1 200 OK\r\n"
         << "Content-Type: text/html; charset=utf-8\r\n"
         << "Cache-Control: no-cache\r\n"
+        << "X-Content-Type-Options: nosniff\r\n"
+        << "X-Frame-Options: DENY\r\n"
         << "Content-Length: " << len << "\r\n"
         << "Connection: close\r\n\r\n";
     const std::string hdr = oss.str();
@@ -1546,15 +1590,19 @@ static void mkdir_p(const std::string & path) {
     if (!cur.empty()) (void) ::mkdir(cur.c_str(), 0755);
 }
 
-bool send_sse_headers(int fd) {
-    const std::string hdr =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-        "Connection: close\r\n\r\n";
-    return send_str(fd, hdr);
+bool send_sse_headers(int fd, const std::string & cors_origin = std::string()) {
+    std::ostringstream oss;
+    oss << "HTTP/1.1 200 OK\r\n"
+        << "Content-Type: text/event-stream; charset=utf-8\r\n"
+        << "Cache-Control: no-cache\r\n"
+        << "X-Content-Type-Options: nosniff\r\n";
+    if (!cors_origin.empty()) {
+        oss << "Access-Control-Allow-Origin: " << cors_origin << "\r\n"
+            << "Vary: Origin\r\n"
+            << "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
+    }
+    oss << "Connection: close\r\n\r\n";
+    return send_str(fd, oss.str());
 }
 
 struct HttpRequest {
@@ -1726,9 +1774,10 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
     timeval tv{ 1, 0 };
     (void) ::setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    std::printf("ROCmFPX OpenAI Server & Web UI listening on http://%s:%d (API: /v1, model='%s', ctx=%d, spec=%d)\n",
+    std::printf("ROCmFPX OpenAI Server & Web UI listening on http://%s:%d (API: /v1, model='%s', ctx=%d, spec=%d, access=%s)\n",
                 opts.host.c_str(), opts.port, opts.model_alias.c_str(),
-                engine.max_seq_len(), (int) engine.options().spec.mode);
+                engine.max_seq_len(), (int) engine.options().spec.mode,
+                opts.allow_public ? "PUBLIC" : "LAN+Tailscale-only");
     std::fflush(stdout);
 
     std::mutex gpu_mtx;
@@ -1752,8 +1801,23 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             return;
         }
 
+        // Cross-origin defense: block public websites from making browser CSRF/CORS calls to local/LAN engine.
+        std::string cors_origin;
+        auto oit = req.headers.find("origin");
+        if (oit != req.headers.end() && !oit->second.empty()) {
+            if (!opts.allow_public && !is_private_origin(oit->second)) {
+                send_json_response(cfd, 403, "Forbidden",
+                                   "{\"error\":{\"message\":\"Cross-origin access from public origins is blocked (LAN & Tailscale only)\"}}");
+                ::close(cfd);
+                return;
+            }
+            cors_origin = oit->second;
+        } else if (opts.allow_public) {
+            cors_origin = "*";
+        }
+
         if (req.method == "OPTIONS") {
-            send_json_response(cfd, 200, "OK", "{}");
+            send_json_response(cfd, 200, "OK", "{}", cors_origin);
             ::close(cfd);
             return;
         }
@@ -1838,7 +1902,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         }
 
         if (req.method == "GET" && req.path == "/api/gpus") {
-            send_json_response(cfd, 200, "OK", json_dump(collect_gpu_telemetry()));
+            send_json_response(cfd, 200, "OK", json_dump(collect_gpu_telemetry()), cors_origin);
             ::close(cfd);
             return;
         }
@@ -1854,10 +1918,18 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             st.set("model_dir", Json::make_str(opts.model_dir));
             st.set("n_layer", Json::make_int(cfg.n_layer));
             st.set("n_embd", Json::make_int(cfg.n_embd));
+            st.set("n_head", Json::make_int(cfg.n_head));
+            st.set("n_head_kv", Json::make_int(cfg.n_head_kv));
             st.set("n_expert", Json::make_int(cfg.n_expert));
+            st.set("n_expert_used", Json::make_int(cfg.n_expert_used));
             st.set("max_seq_len", Json::make_int(engine.max_seq_len()));
+            st.set("context_native", Json::make_int(cfg.n_ctx_train));
             st.set("kv_type", Json::make_str(engine.options().kv_type == KvCacheType::Q8_0 ? "Q8_0" : "F16"));
             st.set("spec_mode", Json::make_str(spec_mode_name(engine.options().spec.mode)));
+            st.set("draft_mode", Json::make_str(engine.has_dflash2() ? "DFlash2" : (engine.has_mtp() ? "MTP" : "OFF")));
+            st.set("access_policy", Json::make_str(opts.allow_public ? "public" : "lan_tailscale_only"));
+            st.set("bind_host", Json::make_str(opts.host));
+            st.set("port", Json::make_int(opts.port));
             Json runs = Json::make_arr();
             {
                 std::lock_guard<std::mutex> lk(stats_mtx);
@@ -1873,7 +1945,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 }
             }
             st.set("recent_runs", std::move(runs));
-            send_json_response(cfd, 200, "OK", json_dump(st));
+            send_json_response(cfd, 200, "OK", json_dump(st), cors_origin);
             ::close(cfd);
             return;
         }
@@ -1888,7 +1960,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             Json root = Json::make_obj();
             root.set("dirs", std::move(dirs));
             root.set("models", std::move(models));
-            send_json_response(cfd, 200, "OK", json_dump(root));
+            send_json_response(cfd, 200, "OK", json_dump(root), cors_origin);
             ::close(cfd);
             return;
         }
@@ -2166,7 +2238,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 ::close(cfd);
                 return;
             }
-            if (!send_sse_headers(cfd)) { ::close(cfd); return; }
+            if (!send_sse_headers(cfd, cors_origin)) { ::close(cfd); return; }
             for (;;) {
                 std::string snap = job->snapshot_json();
                 if (!send_str(cfd, "data: " + snap + "\n\n")) break;
@@ -2207,7 +2279,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             h.set("status", Json::make_str("ok"));
             h.set("model", Json::make_str(opts.model_alias));
             h.set("max_seq_len", Json::make_num((double) engine.max_seq_len()));
-            send_json_response(cfd, 200, "OK", json_dump(h));
+            send_json_response(cfd, 200, "OK", json_dump(h), cors_origin);
             ::close(cfd);
             return;
         }
@@ -2223,7 +2295,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             Json root = Json::make_obj();
             root.set("object", Json::make_str("list"));
             root.set("data", std::move(data));
-            send_json_response(cfd, 200, "OK", json_dump(root));
+            send_json_response(cfd, 200, "OK", json_dump(root), cors_origin);
             ::close(cfd);
             return;
         }
@@ -2307,7 +2379,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             std::lock_guard<std::mutex> lk(gpu_mtx);
 
             if (stream) {
-                if (!send_sse_headers(cfd)) { ::close(cfd); return; }
+                if (!send_sse_headers(cfd, cors_origin)) { ::close(cfd); return; }
                 // Opening role delta (standard OpenAI SSE convention expected by pi / OpenAI SDKs)
                 if (!send_str(cfd, make_sse_chunk(cmpl_id, created, req_model,
                                                   "{\"role\":\"assistant\",\"content\":\"\"}", nullptr))) {
@@ -2466,7 +2538,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 resp.set("usage", std::move(usage));
                 resp.set("timings", std::move(timings));
 
-                send_json_response(cfd, 200, "OK", json_dump(resp));
+                send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin);
                 record_run(m, fr);
                 std::fprintf(stderr,
                              "[HTTP] POST %s | prompt=%d (cached=%d) | gen=%d | prefill=%.0f tok/s (%.1f ms) | decode=%.1f tok/s | tools=%zu | finish=%s\n",
@@ -2487,6 +2559,18 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         socklen_t clen = sizeof(caddr);
         int cfd = ::accept(listen_fd, (sockaddr *) &caddr, &clen);
         if (cfd < 0) continue;
+        if (!opts.allow_public) {
+            const uint32_t peer_ip = ntohl(caddr.sin_addr.s_addr);
+            if (!is_lan_or_tailscale_ipv4(peer_ip)) {
+                char ip_str[INET_ADDRSTRLEN] = {};
+                (void) ::inet_ntop(AF_INET, &caddr.sin_addr, ip_str, sizeof(ip_str));
+                std::fprintf(stderr, "[SECURITY] Blocked non-LAN/Tailscale peer %s\n", ip_str);
+                send_json_response(cfd, 403, "Forbidden",
+                                   "{\"error\":{\"message\":\"Access restricted to localhost, LAN, and Tailscale networks\"}}");
+                ::close(cfd);
+                continue;
+            }
+        }
         std::thread(handle_client, cfd).detach();
     }
 
