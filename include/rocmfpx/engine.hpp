@@ -348,6 +348,7 @@ public:
 
     const ModelConfig &     config() const { return gguf_.config(); }
     const SimpleTokenizer & tokenizer() const { return gguf_.tokenizer(); }
+    const std::string &     container_format() const { return gguf_.container_format(); }
     const MemoryStats &     mem_stats() const { return mem_.stats(); }
     const CommGroup &       comm() const { return comm_; }
 

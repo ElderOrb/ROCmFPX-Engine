@@ -27,6 +27,7 @@ struct MemoryPolicy {
     size_t           ssd_cache_mb     = 2048;   // Pinned LRU cache for SSD-backed lazy tables (e.g. PLE)
     bool             ssd_direct_io    = false;  // Optional O_DIRECT reads for SSD cache
     bool             keep_ple_on_ssd  = true;   // Keep huge per_layer_token_embd on SSD LRU cache
+    bool             force_uma        = false;  // Force Unified-Memory APU zero-copy mode (Strix Halo/Gorgon)
 };
 
 struct MemoryStats {
@@ -37,6 +38,9 @@ struct MemoryStats {
     uint64_t ssd_cache_hits      = 0;
     uint64_t ssd_cache_misses    = 0;
     uint64_t dma_prefetch_bytes  = 0;
+    bool        gpu_is_uma[8]    = {};
+    std::string gpu_arch[8];
+    std::string gpu_name[8];
 };
 
 // Pinned-RAM LRU cache backed by NVMe SSD pread() for giant sparse tables (PLE / cold experts).

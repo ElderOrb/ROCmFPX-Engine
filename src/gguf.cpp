@@ -1,5 +1,7 @@
 #include "rocmfpx/gguf.hpp"
+#include "rocmfpx/json.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -7,7 +9,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -160,6 +164,7 @@ void SimpleTokenizer::init_from_vocab(std::vector<std::string> tokens,
                                       int32_t bos, int32_t eos, bool byte_level,
                                       std::vector<uint8_t> special_flags) {
     id_to_token      = std::move(tokens);
+    raw_merges       = merges;
     token_is_special = std::move(special_flags);
     bos_id           = bos;
     eos_id           = eos;
@@ -358,22 +363,622 @@ GgufFile::~GgufFile() {
 }
 
 void GgufFile::close() {
-    if (mmap_base_ && mmap_base_ != MAP_FAILED) {
-        munmap(mmap_base_, file_size_);
+    for (auto & s : shards_) {
+        if (s.mmap_base && s.mmap_base != MAP_FAILED) {
+            munmap(s.mmap_base, s.map_len);
+        }
+        if (s.fd >= 0) ::close(s.fd);
     }
+    shards_.clear();
     mmap_base_ = nullptr;
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
-    }
+    fd_        = -1;
     file_size_ = 0;
+    data_offset_ = 0;
+    container_format_ = "gguf";
+    cfg_ = ModelConfig{};
     tensors_.clear();
     tensor_index_.clear();
+}
+
+static bool has_suffix(const std::string & s, const std::string & suf) {
+    return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+static std::string dirname_of(const std::string & p) {
+    auto pos = p.find_last_of('/');
+    return (pos == std::string::npos) ? "." : p.substr(0, pos);
+}
+
+static bool read_text_file(const std::string & path, std::string & out) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+std::string map_hf_tensor_name(const std::string & hf) {
+    if (hf == "model.embed_tokens.weight" || hf == "tok_embeddings.weight") return "token_embd.weight";
+    if (hf == "model.norm.weight" || hf == "norm.weight")                   return "output_norm.weight";
+    if (hf == "lm_head.weight" || hf == "output.weight")                    return "output.weight";
+
+    const std::string pfx = "model.layers.";
+    if (hf.rfind(pfx, 0) != 0) return "";
+    size_t dot = hf.find('.', pfx.size());
+    if (dot == std::string::npos) return "";
+    const std::string lidx = hf.substr(pfx.size(), dot - pfx.size());
+    const std::string rest = hf.substr(dot + 1);
+    const std::string bp   = "blk." + lidx + ".";
+
+    if (rest == "input_layernorm.weight")              return bp + "attn_norm.weight";
+    if (rest == "post_attention_layernorm.weight")     return bp + "post_attention_norm.weight";
+    if (rest == "self_attn.q_proj.weight")             return bp + "attn_q.weight";
+    if (rest == "self_attn.k_proj.weight")             return bp + "attn_k.weight";
+    if (rest == "self_attn.v_proj.weight")             return bp + "attn_v.weight";
+    if (rest == "self_attn.o_proj.weight")             return bp + "attn_output.weight";
+    if (rest == "self_attn.q_norm.weight")             return bp + "attn_q_norm.weight";
+    if (rest == "self_attn.k_norm.weight")             return bp + "attn_k_norm.weight";
+    if (rest == "self_attn.g_proj.weight" ||
+        rest == "self_attn.gate_proj.weight")          return bp + "attn_gate.weight";
+    if (rest == "mlp.gate_proj.weight")                return bp + "ffn_gate.weight";
+    if (rest == "mlp.up_proj.weight")                  return bp + "ffn_up.weight";
+    if (rest == "mlp.down_proj.weight")                return bp + "ffn_down.weight";
+    if (rest == "mlp.gate.weight")                     return bp + "ffn_gate_inp.weight";
+    if (rest == "mlp.gate.e_score_correction_bias")    return bp + "exp_probs_b.bias";
+    if (rest == "mlp.shared_expert.gate_proj.weight" ||
+        rest == "mlp.shared_experts.gate_proj.weight") return bp + "ffn_gate_shexp.weight";
+    if (rest == "mlp.shared_expert.up_proj.weight" ||
+        rest == "mlp.shared_experts.up_proj.weight")   return bp + "ffn_up_shexp.weight";
+    if (rest == "mlp.shared_expert.down_proj.weight" ||
+        rest == "mlp.shared_experts.down_proj.weight") return bp + "ffn_down_shexp.weight";
+    if (rest == "mlp.shared_expert_gate.weight")       return bp + "ffn_gate_inp_shexp.weight";
+    return "";
+}
+
+std::vector<uint8_t> pack_string_list_blob(const std::vector<std::string> & list) {
+    size_t total = 4;
+    for (const auto & s : list) total += 4 + s.size();
+    std::vector<uint8_t> out(total);
+    uint8_t * p = out.data();
+    uint32_t cnt = (uint32_t) list.size();
+    std::memcpy(p, &cnt, 4); p += 4;
+    for (const auto & s : list) {
+        uint32_t len = (uint32_t) s.size();
+        std::memcpy(p, &len, 4); p += 4;
+        if (len > 0) { std::memcpy(p, s.data(), len); p += len; }
+    }
+    return out;
+}
+
+std::vector<std::string> unpack_string_list_blob(const uint8_t * data, size_t nbytes) {
+    std::vector<std::string> out;
+    if (!data || nbytes < 4) return out;
+    uint32_t cnt = 0;
+    std::memcpy(&cnt, data, 4);
+    size_t pos = 4;
+    out.reserve(cnt);
+    for (uint32_t i = 0; i < cnt && pos + 4 <= nbytes; ++i) {
+        uint32_t len = 0;
+        std::memcpy(&len, data + pos, 4);
+        pos += 4;
+        if (pos + len > nbytes) break;
+        out.emplace_back((const char *) (data + pos), len);
+        pos += len;
+    }
+    return out;
+}
+
+std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_level) {
+    Json j = Json::make_obj();
+    j.set("architecture", Json::make_str(c.architecture));
+    j.set("name", Json::make_str(c.name));
+    j.set("n_layer", Json::make_int(c.n_layer));
+    j.set("n_layer_all", Json::make_int(c.n_layer_all));
+    j.set("n_layer_nextn", Json::make_int(c.n_layer_nextn));
+    j.set("n_vocab", Json::make_int(c.n_vocab));
+    j.set("n_embd", Json::make_int(c.n_embd));
+    j.set("n_ff", Json::make_int(c.n_ff));
+    j.set("n_ctx_train", Json::make_int(c.n_ctx_train));
+    j.set("n_head", Json::make_int(c.n_head));
+    j.set("n_head_kv", Json::make_int(c.n_head_kv));
+    j.set("head_dim_k", Json::make_int(c.head_dim_k));
+    j.set("head_dim_v", Json::make_int(c.head_dim_v));
+    j.set("rope_dim", Json::make_int(c.rope_dim));
+    j.set("rope_freq_base", Json::make_num((double) c.rope_freq_base));
+    j.set("rms_eps", Json::make_num((double) c.rms_eps));
+    j.set("rms_weight_plus1", Json::make_bool(c.rms_weight_plus1));
+    j.set("n_expert", Json::make_int(c.n_expert));
+    j.set("n_expert_used", Json::make_int(c.n_expert_used));
+    j.set("n_ff_exp", Json::make_int(c.n_ff_exp));
+    j.set("n_ff_shexp", Json::make_int(c.n_ff_shexp));
+    j.set("moe_use_sigmoid", Json::make_bool(c.moe_use_sigmoid));
+    j.set("moe_norm_topk_prob", Json::make_bool(c.moe_norm_topk_prob));
+    j.set("moe_routed_scale", Json::make_num((double) c.moe_routed_scale));
+    j.set("ssm_conv_kernel", Json::make_int(c.ssm_conv_kernel));
+    j.set("ssm_state_size", Json::make_int(c.ssm_state_size));
+    j.set("ssm_group_count", Json::make_int(c.ssm_group_count));
+    j.set("ssm_dt_rank", Json::make_int(c.ssm_dt_rank));
+    j.set("ssm_inner_size", Json::make_int(c.ssm_inner_size));
+    j.set("full_attn_interval", Json::make_int(c.full_attn_interval));
+    {
+        Json a = Json::make_arr();
+        for (uint8_t v : c.is_recurrent) a.arr.push_back(Json::make_int(v ? 1 : 0));
+        j.set("is_recurrent", std::move(a));
+    }
+    j.set("hc_count", Json::make_int(c.hc_count));
+    j.set("hc_low_rank", Json::make_int(c.hc_low_rank));
+    j.set("ple_layer", Json::make_int(c.ple_layer));
+    j.set("ple_ngram_size", Json::make_int(c.ple_ngram_size));
+    j.set("ple_heads_per_ngram", Json::make_int(c.ple_heads_per_ngram));
+    j.set("ple_n_heads", Json::make_int(c.ple_n_heads));
+    j.set("ple_head_dim", Json::make_int(c.ple_head_dim));
+    j.set("ple_conv_kernel", Json::make_int(c.ple_conv_kernel));
+    j.set("ple_eos_token_id", Json::make_int(c.ple_eos_token_id));
+    auto set_u64_strs = [&](const char * k, const std::vector<uint64_t> & vec) {
+        Json a = Json::make_arr();
+        for (uint64_t v : vec) a.arr.push_back(Json::make_str(std::to_string(v)));
+        j.set(k, std::move(a));
+    };
+    set_u64_strs("ple_multipliers", c.ple_multipliers);
+    set_u64_strs("ple_head_offsets", c.ple_head_offsets);
+    set_u64_strs("ple_head_vocab_sizes", c.ple_head_vocab_sizes);
+    j.set("hadamard_block_size", Json::make_int(c.hadamard_block_size));
+    {
+        Json a = Json::make_arr();
+        std::vector<std::string> sorted_hw(c.hadamard_weights.begin(), c.hadamard_weights.end());
+        std::sort(sorted_hw.begin(), sorted_hw.end());
+        for (const auto & s : sorted_hw) a.arr.push_back(Json::make_str(s));
+        j.set("hadamard_weights", std::move(a));
+    }
+    j.set("bos_token_id", Json::make_int(c.bos_token_id));
+    j.set("eos_token_id", Json::make_int(c.eos_token_id));
+    j.set("pad_token_id", Json::make_int(c.pad_token_id));
+    j.set("add_bos", Json::make_bool(c.add_bos));
+    j.set("has_attn_gate", Json::make_bool(c.has_attn_gate));
+    j.set("has_sep_attn_gate", Json::make_bool(c.has_sep_attn_gate));
+    j.set("tied_embeddings", Json::make_bool(c.tied_embeddings));
+    j.set("tok_byte_level", Json::make_bool(tok_byte_level));
+    return json_dump(j);
+}
+
+bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c, bool & tok_byte_level) {
+    Json j;
+    JsonParser jp(json_str);
+    if (!jp.parse(j) || !j.is_obj()) return false;
+    c = ModelConfig{};
+    c.architecture        = j.str_or("architecture", "llama");
+    c.name                = j.str_or("name", "");
+    c.n_layer             = (uint32_t) j.int_or("n_layer", 0);
+    c.n_layer_all         = (uint32_t) j.int_or("n_layer_all", c.n_layer);
+    c.n_layer_nextn       = (uint32_t) j.int_or("n_layer_nextn", 0);
+    c.n_vocab             = (uint32_t) j.int_or("n_vocab", 0);
+    c.n_embd              = (uint32_t) j.int_or("n_embd", 0);
+    c.n_ff                = (uint32_t) j.int_or("n_ff", 0);
+    c.n_ctx_train         = (uint32_t) j.int_or("n_ctx_train", 4096);
+    c.n_head              = (uint32_t) j.int_or("n_head", 0);
+    c.n_head_kv           = (uint32_t) j.int_or("n_head_kv", c.n_head);
+    c.head_dim_k          = (uint32_t) j.int_or("head_dim_k", 0);
+    c.head_dim_v          = (uint32_t) j.int_or("head_dim_v", c.head_dim_k);
+    c.rope_dim            = (uint32_t) j.int_or("rope_dim", c.head_dim_k);
+    c.rope_freq_base      = (float) j.num_or("rope_freq_base", 10000.0);
+    c.rms_eps             = (float) j.num_or("rms_eps", 1e-6);
+    c.rms_weight_plus1    = j.bool_or("rms_weight_plus1", false);
+    c.n_expert            = (uint32_t) j.int_or("n_expert", 0);
+    c.n_expert_used       = (uint32_t) j.int_or("n_expert_used", 0);
+    c.n_ff_exp            = (uint32_t) j.int_or("n_ff_exp", 0);
+    c.n_ff_shexp          = (uint32_t) j.int_or("n_ff_shexp", 0);
+    c.moe_use_sigmoid     = j.bool_or("moe_use_sigmoid", false);
+    c.moe_norm_topk_prob  = j.bool_or("moe_norm_topk_prob", true);
+    c.moe_routed_scale    = (float) j.num_or("moe_routed_scale", 1.0);
+    c.ssm_conv_kernel     = (uint32_t) j.int_or("ssm_conv_kernel", 0);
+    c.ssm_state_size      = (uint32_t) j.int_or("ssm_state_size", 0);
+    c.ssm_group_count     = (uint32_t) j.int_or("ssm_group_count", 0);
+    c.ssm_dt_rank         = (uint32_t) j.int_or("ssm_dt_rank", 0);
+    c.ssm_inner_size      = (uint32_t) j.int_or("ssm_inner_size", 0);
+    c.full_attn_interval  = (uint32_t) j.int_or("full_attn_interval", 0);
+    if (const Json * a = j.get("is_recurrent"); a && a->is_arr()) {
+        c.is_recurrent.reserve(a->arr.size());
+        for (const auto & el : a->arr) c.is_recurrent.push_back((el.is_num() && el.ival != 0) ? 1 : 0);
+    }
+    if (c.is_recurrent.size() < c.n_layer_all) c.is_recurrent.resize(c.n_layer_all, 0);
+    c.hc_count            = (uint32_t) j.int_or("hc_count", 1);
+    c.hc_low_rank         = (uint32_t) j.int_or("hc_low_rank", 0);
+    c.ple_layer           = (int32_t) j.int_or("ple_layer", -1);
+    c.ple_ngram_size      = (uint32_t) j.int_or("ple_ngram_size", 0);
+    c.ple_heads_per_ngram = (uint32_t) j.int_or("ple_heads_per_ngram", 0);
+    c.ple_n_heads         = (uint32_t) j.int_or("ple_n_heads", 0);
+    c.ple_head_dim        = (uint32_t) j.int_or("ple_head_dim", 0);
+    c.ple_conv_kernel     = (uint32_t) j.int_or("ple_conv_kernel", 0);
+    c.ple_eos_token_id    = (int32_t) j.int_or("ple_eos_token_id", -1);
+    auto get_u64_strs = [&](const char * k, std::vector<uint64_t> & out) {
+        if (const Json * a = j.get(k); a && a->is_arr()) {
+            for (const auto & el : a->arr) {
+                if (el.is_str()) out.push_back(std::strtoull(el.sval.c_str(), nullptr, 10));
+                else if (el.is_num()) out.push_back((uint64_t) el.ival);
+            }
+        }
+    };
+    get_u64_strs("ple_multipliers", c.ple_multipliers);
+    get_u64_strs("ple_head_offsets", c.ple_head_offsets);
+    get_u64_strs("ple_head_vocab_sizes", c.ple_head_vocab_sizes);
+    c.hadamard_block_size = (uint32_t) j.int_or("hadamard_block_size", 0);
+    if (const Json * a = j.get("hadamard_weights"); a && a->is_arr()) {
+        for (const auto & el : a->arr) if (el.is_str()) c.hadamard_weights.insert(el.sval);
+    }
+    c.bos_token_id        = (int32_t) j.int_or("bos_token_id", -1);
+    c.eos_token_id        = (int32_t) j.int_or("eos_token_id", -1);
+    c.pad_token_id        = (int32_t) j.int_or("pad_token_id", -1);
+    c.add_bos             = j.bool_or("add_bos", false);
+    c.has_attn_gate       = j.bool_or("has_attn_gate", false);
+    c.has_sep_attn_gate   = j.bool_or("has_sep_attn_gate", false);
+    c.tied_embeddings     = j.bool_or("tied_embeddings", false);
+    tok_byte_level        = j.bool_or("tok_byte_level", true);
+    return true;
+}
+
+static bool load_hf_tokenizer_json(const std::string & dir, ModelConfig & cfg, SimpleTokenizer & tok) {
+    std::string raw;
+    if (!read_text_file(dir + "/tokenizer.json", raw)) return false;
+    Json root;
+    JsonParser jp(raw);
+    if (!jp.parse(root) || !root.is_obj()) return false;
+
+    std::vector<std::string> vocab;
+    std::vector<uint8_t>     special;
+    std::vector<std::string> merges;
+
+    if (const Json * mod = root.get("model"); mod && mod->is_obj()) {
+        if (const Json * vm = mod->get("vocab"); vm && vm->is_obj()) {
+            int64_t max_id = -1;
+            for (size_t i = 0; i < vm->vals.size(); ++i) {
+                if (vm->vals[i].is_num()) max_id = std::max(max_id, vm->vals[i].ival);
+            }
+            if (max_id >= 0 && max_id < 2000000) {
+                vocab.resize((size_t) max_id + 1);
+                special.resize((size_t) max_id + 1, 0);
+                for (size_t i = 0; i < vm->keys.size(); ++i) {
+                    int64_t id = vm->vals[i].ival;
+                    if (id >= 0 && (size_t) id < vocab.size()) vocab[(size_t) id] = vm->keys[i];
+                }
+            }
+        }
+        if (const Json * mg = mod->get("merges"); mg && mg->is_arr()) {
+            merges.reserve(mg->arr.size());
+            for (const auto & el : mg->arr) {
+                if (el.is_str()) {
+                    merges.push_back(el.sval);
+                } else if (el.is_arr() && el.arr.size() == 2 && el.arr[0].is_str() && el.arr[1].is_str()) {
+                    merges.push_back(el.arr[0].sval + " " + el.arr[1].sval);
+                }
+            }
+        }
+    }
+    if (const Json * at = root.get("added_tokens"); at && at->is_arr()) {
+        for (const auto & el : at->arr) {
+            if (!el.is_obj()) continue;
+            int64_t id = el.int_or("id", -1);
+            std::string content = el.str_or("content", "");
+            bool is_sp = el.bool_or("special", false);
+            if (id >= 0 && id < 2000000) {
+                if ((size_t) id >= vocab.size()) {
+                    vocab.resize((size_t) id + 1);
+                    special.resize((size_t) id + 1, 0);
+                }
+                vocab[(size_t) id] = content;
+                if (is_sp) special[(size_t) id] = 1;
+            }
+        }
+    }
+    if (vocab.empty()) return false;
+    if (cfg.n_vocab == 0) cfg.n_vocab = (uint32_t) vocab.size();
+    tok.init_from_vocab(std::move(vocab), std::move(merges), cfg.bos_token_id, cfg.eos_token_id, true, std::move(special));
+    return true;
+}
+
+static bool load_hf_config_json(const std::string & dir, ModelConfig & cfg) {
+    std::string raw;
+    if (!read_text_file(dir + "/config.json", raw)) return false;
+    Json j;
+    JsonParser jp(raw);
+    if (!jp.parse(j) || !j.is_obj()) return false;
+
+    cfg.architecture   = j.str_or("model_type", "llama");
+    cfg.name           = j.str_or("_name_or_path", cfg.architecture);
+    cfg.n_layer        = (uint32_t) j.int_or("num_hidden_layers", 0);
+    cfg.n_layer_all    = cfg.n_layer;
+    cfg.n_vocab        = (uint32_t) j.int_or("vocab_size", 0);
+    cfg.n_embd         = (uint32_t) j.int_or("hidden_size", 0);
+    cfg.n_ff           = (uint32_t) j.int_or("intermediate_size", 0);
+    cfg.n_ctx_train    = (uint32_t) j.int_or("max_position_embeddings", 4096);
+    cfg.n_head         = (uint32_t) j.int_or("num_attention_heads", 0);
+    cfg.n_head_kv      = (uint32_t) j.int_or("num_key_value_heads", cfg.n_head);
+    cfg.head_dim_k     = (uint32_t) j.int_or("head_dim", cfg.n_head > 0 ? cfg.n_embd / cfg.n_head : 0);
+    cfg.head_dim_v     = cfg.head_dim_k;
+    cfg.rope_dim       = cfg.head_dim_k;
+    cfg.rope_freq_base = (float) j.num_or("rope_theta", 10000.0);
+    cfg.rms_eps        = (float) j.num_or("rms_norm_eps", 1e-6);
+    cfg.n_expert       = (uint32_t) j.int_or("num_experts", j.int_or("num_local_experts", j.int_or("n_routed_experts", 0)));
+    cfg.n_expert_used  = (uint32_t) j.int_or("num_experts_per_tok", 0);
+    cfg.n_ff_exp       = (uint32_t) j.int_or("moe_intermediate_size", 0);
+    cfg.n_ff_shexp     = (uint32_t) j.int_or("shared_expert_intermediate_size", 0);
+    cfg.moe_routed_scale = (float) j.num_or("routed_scaling_factor", 1.0);
+    cfg.moe_norm_topk_prob = j.bool_or("norm_topk_prob", true);
+    cfg.moe_use_sigmoid = (j.str_or("scoring_func", "") == "sigmoid");
+    cfg.tied_embeddings = j.bool_or("tie_word_embeddings", false);
+    cfg.bos_token_id   = (int32_t) j.int_or("bos_token_id", -1);
+    if (const Json * eos = j.get("eos_token_id")) {
+        if (eos->is_num()) cfg.eos_token_id = (int32_t) eos->ival;
+        else if (eos->is_arr() && !eos->arr.empty() && eos->arr[0].is_num()) cfg.eos_token_id = (int32_t) eos->arr[0].ival;
+    }
+    cfg.is_recurrent.assign(cfg.n_layer_all, 0);
+    return true;
+}
+
+static TensorType safetensors_dtype_to_type(const std::string & dt) {
+    if (dt == "F32")  return TensorType::F32;
+    if (dt == "F16")  return TensorType::F16;
+    if (dt == "BF16") return TensorType::BF16;
+    return TensorType::UNKNOWN;
 }
 
 bool GgufFile::open(const std::string & path, bool use_mmap) {
     close();
     path_ = path;
+
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        std::fprintf(stderr, "rocmfpx: path not found: %s\n", path.c_str());
+        return false;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        return open_safetensors(path, use_mmap);
+    }
+    if (has_suffix(path, ".safetensors")) {
+        return open_safetensors(path, use_mmap);
+    }
+    // Sniff magic bytes: "GGUF" -> GGUF, otherwise try safetensors.
+    int probe = ::open(path.c_str(), O_RDONLY);
+    if (probe < 0) {
+        std::fprintf(stderr, "rocmfpx: failed to open %s\n", path.c_str());
+        return false;
+    }
+    char hdr[16] = {};
+    ssize_t nr = ::read(probe, hdr, sizeof(hdr));
+    ::close(probe);
+    if (nr >= 4 && std::memcmp(hdr, "GGUF", 4) == 0) {
+        return open_gguf(path, use_mmap);
+    }
+    if (nr >= 9) {
+        uint64_t hlen = 0;
+        std::memcpy(&hlen, hdr, 8);
+        if (hlen > 2 && hlen < 256ull * 1024 * 1024 && hdr[8] == '{') {
+            return open_safetensors(path, use_mmap);
+        }
+    }
+    return open_gguf(path, use_mmap);
+}
+
+bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return false;
+
+    std::vector<std::string> shard_paths;
+    std::string base_dir;
+    if (S_ISDIR(st.st_mode)) {
+        base_dir = path;
+        std::string idx_raw;
+        if (read_text_file(base_dir + "/model.safetensors.index.json", idx_raw)) {
+            Json idx;
+            JsonParser jp(idx_raw);
+            if (jp.parse(idx) && idx.is_obj()) {
+                if (const Json * wm = idx.get("weight_map"); wm && wm->is_obj()) {
+                    std::unordered_set<std::string> seen;
+                    for (const auto & v : wm->vals) {
+                        if (v.is_str() && seen.insert(v.sval).second) {
+                            shard_paths.push_back(base_dir + "/" + v.sval);
+                        }
+                    }
+                    std::sort(shard_paths.begin(), shard_paths.end());
+                }
+            }
+        }
+        if (shard_paths.empty()) {
+            DIR * d = ::opendir(base_dir.c_str());
+            if (d) {
+                while (dirent * ent = ::readdir(d)) {
+                    std::string fn = ent->d_name;
+                    if (has_suffix(fn, ".safetensors")) shard_paths.push_back(base_dir + "/" + fn);
+                }
+                ::closedir(d);
+                std::sort(shard_paths.begin(), shard_paths.end());
+            }
+        }
+    } else {
+        base_dir = dirname_of(path);
+        shard_paths.push_back(path);
+    }
+
+    if (shard_paths.empty()) {
+        std::fprintf(stderr, "rocmfpx: no .safetensors files found at %s\n", path.c_str());
+        return false;
+    }
+
+    bool is_rocmfpx_v1 = false;
+    bool tok_byte_level = true;
+    Json tensor_meta_obj;
+    bool has_tensor_meta = false;
+
+    for (size_t si = 0; si < shard_paths.size(); ++si) {
+        ShardFile sf;
+        sf.path = shard_paths[si];
+        sf.fd   = ::open(sf.path.c_str(), O_RDONLY);
+        if (sf.fd < 0) { close(); return false; }
+        struct stat sst{};
+        if (fstat(sf.fd, &sst) != 0 || sst.st_size < 16) { ::close(sf.fd); close(); return false; }
+        sf.file_size = (size_t) sst.st_size;
+
+        uint64_t header_len = 0;
+        if (::pread(sf.fd, &header_len, 8, 0) != 8 || header_len < 2 || header_len > 256ull * 1024 * 1024 ||
+            8 + header_len > sf.file_size) {
+            std::fprintf(stderr, "rocmfpx: invalid safetensors header length in %s\n", sf.path.c_str());
+            ::close(sf.fd);
+            close();
+            return false;
+        }
+        const uint64_t shard_data_off = 8 + header_len;
+
+        sf.map_len = use_mmap ? sf.file_size : std::min<size_t>(sf.file_size, (size_t) shard_data_off);
+        sf.mmap_base = mmap(nullptr, sf.map_len, PROT_READ, MAP_PRIVATE, sf.fd, 0);
+        if (sf.mmap_base == MAP_FAILED) {
+            sf.mmap_base = nullptr;
+            ::close(sf.fd);
+            close();
+            return false;
+        }
+        shards_.push_back(sf);
+        if (si == 0) {
+            fd_          = sf.fd;
+            mmap_base_   = sf.mmap_base;
+            file_size_   = sf.file_size;
+            data_offset_ = shard_data_off;
+        }
+
+        std::string hdr_json((const char *) sf.mmap_base + 8, (size_t) header_len);
+        Json root;
+        JsonParser jp(hdr_json);
+        if (!jp.parse(root) || !root.is_obj()) {
+            std::fprintf(stderr, "rocmfpx: failed to parse safetensors JSON header in %s\n", sf.path.c_str());
+            close();
+            return false;
+        }
+
+        if (const Json * meta = root.get("__metadata__"); meta && meta->is_obj()) {
+            if (meta->str_or("format") == "rocmfpx_v1") {
+                is_rocmfpx_v1 = true;
+                container_format_ = "rocmfpx_safetensors";
+                const std::string cfg_s = meta->str_or("rocmfpx.config_json");
+                if (!cfg_s.empty() && !deserialize_model_config_json(cfg_s, cfg_, tok_byte_level)) {
+                    std::fprintf(stderr, "rocmfpx: failed to parse rocmfpx.config_json\n");
+                    close();
+                    return false;
+                }
+                const std::string tm_s = meta->str_or("rocmfpx.tensor_meta");
+                if (!tm_s.empty()) {
+                    JsonParser tp(tm_s);
+                    if (tp.parse(tensor_meta_obj) && tensor_meta_obj.is_obj()) has_tensor_meta = true;
+                }
+            }
+        }
+
+        for (size_t k = 0; k < root.keys.size(); ++k) {
+            const std::string & tname = root.keys[k];
+            if (tname == "__metadata__") continue;
+            const Json & entry = root.vals[k];
+            if (!entry.is_obj()) continue;
+            const Json * offs = entry.get("data_offsets");
+            if (!offs || !offs->is_arr() || offs->arr.size() != 2) continue;
+            const uint64_t rel_beg = (uint64_t) offs->arr[0].ival;
+            const uint64_t rel_end = (uint64_t) offs->arr[1].ival;
+            if (rel_end < rel_beg || shard_data_off + rel_end > sf.file_size) continue;
+
+            GgufTensorInfo ti;
+            ti.name       = tname;
+            ti.rel_offset = rel_beg;
+            ti.abs_offset = shard_data_off + rel_beg;
+            ti.nbytes     = (size_t) (rel_end - rel_beg);
+            ti.shard_idx  = (int) si;
+
+            if (is_rocmfpx_v1 && has_tensor_meta) {
+                if (const Json * tm = tensor_meta_obj.get(tname); tm && tm->is_arr() && tm->arr.size() >= 7) {
+                    ti.type           = (TensorType) (uint32_t) tm->arr[0].ival;
+                    ti.n_dims         = (uint32_t) tm->arr[1].ival;
+                    ti.ne[0]          = tm->arr[2].ival;
+                    ti.ne[1]          = tm->arr[3].ival;
+                    ti.ne[2]          = tm->arr[4].ival;
+                    ti.ne[3]          = tm->arr[5].ival;
+                    ti.is_preswizzled = (tm->arr[6].ival != 0);
+                } else {
+                    ti.type = safetensors_dtype_to_type(entry.str_or("dtype"));
+                    if (const Json * shp = entry.get("shape"); shp && shp->is_arr()) {
+                        ti.n_dims = (uint32_t) std::min<size_t>(shp->arr.size(), 4);
+                        for (uint32_t d = 0; d < ti.n_dims; ++d) ti.ne[d] = shp->arr[ti.n_dims - 1 - d].ival;
+                    }
+                }
+            } else {
+                // Standard HF safetensors: map tensor name + reverse PyTorch shape to GGML ne[0..3].
+                std::string mapped = map_hf_tensor_name(tname);
+                if (!mapped.empty()) ti.name = mapped;
+                ti.type = safetensors_dtype_to_type(entry.str_or("dtype"));
+                if (const Json * shp = entry.get("shape"); shp && shp->is_arr()) {
+                    ti.n_dims = (uint32_t) std::min<size_t>(shp->arr.size(), 4);
+                    for (uint32_t d = 0; d < ti.n_dims; ++d) ti.ne[d] = shp->arr[ti.n_dims - 1 - d].ival;
+                }
+            }
+
+            tensor_index_[ti.name] = tensors_.size();
+            tensors_.push_back(std::move(ti));
+        }
+    }
+
+    if (!is_rocmfpx_v1) {
+        container_format_ = "hf_safetensors";
+        (void) load_hf_config_json(base_dir, cfg_);
+        if (const auto * te = find_tensor("token_embd.weight")) cfg_.n_vocab = (uint32_t) te->ne[1];
+        cfg_.tied_embeddings = (find_tensor("output.weight") == nullptr);
+    }
+
+    // Load embedded ROCmFPX Hadamard signs and vocab blobs if present inside the .safetensors file.
+    for (const auto & ti : tensors_) {
+        const std::string hs_pfx = "__rocmfpx__.hadamard_signs.";
+        if (ti.name.rfind(hs_pfx, 0) == 0) {
+            uint32_t w = (uint32_t) std::strtoul(ti.name.c_str() + hs_pfx.size(), nullptr, 10);
+            if (w > 0 && ti.nbytes == (size_t) w) {
+                std::vector<int8_t> signs(w);
+                if (read_tensor_slice(ti, 0, signs.data(), w)) {
+                    cfg_.hadamard_signs[w] = std::move(signs);
+                }
+            }
+        }
+    }
+
+    std::vector<std::string> vocab_tokens, vocab_merges;
+    std::vector<uint8_t>     vocab_special;
+    if (const auto * vt = find_tensor("__rocmfpx__.vocab_tokens")) {
+        std::vector<uint8_t> buf(vt->nbytes);
+        if (read_tensor_slice(*vt, 0, buf.data(), buf.size())) {
+            vocab_tokens = unpack_string_list_blob(buf.data(), buf.size());
+        }
+    }
+    if (const auto * vm = find_tensor("__rocmfpx__.vocab_merges")) {
+        std::vector<uint8_t> buf(vm->nbytes);
+        if (read_tensor_slice(*vm, 0, buf.data(), buf.size())) {
+            vocab_merges = unpack_string_list_blob(buf.data(), buf.size());
+        }
+    }
+    if (const auto * vs = find_tensor("__rocmfpx__.vocab_special")) {
+        vocab_special.resize(vs->nbytes);
+        (void) read_tensor_slice(*vs, 0, vocab_special.data(), vocab_special.size());
+    }
+
+    if (!vocab_tokens.empty()) {
+        tok_.init_from_vocab(std::move(vocab_tokens), std::move(vocab_merges),
+                             cfg_.bos_token_id, cfg_.eos_token_id, tok_byte_level, std::move(vocab_special));
+    } else {
+        (void) load_hf_tokenizer_json(base_dir, cfg_, tok_);
+    }
+
+    if (!use_mmap) {
+        for (auto & s : shards_) {
+            if (s.mmap_base) { munmap(s.mmap_base, s.map_len); s.mmap_base = nullptr; s.map_len = 0; }
+        }
+        mmap_base_ = nullptr;
+    }
+    return true;
+}
+
+bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
+    container_format_ = "gguf";
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) {
         std::fprintf(stderr, "rocmfpx: failed to open %s\n", path.c_str());
@@ -381,7 +986,8 @@ bool GgufFile::open(const std::string & path, bool use_mmap) {
     }
     struct stat st{};
     if (fstat(fd_, &st) != 0 || st.st_size < 24) {
-        close();
+        ::close(fd_);
+        fd_ = -1;
         return false;
     }
     file_size_ = (size_t) st.st_size;
@@ -391,9 +997,11 @@ bool GgufFile::open(const std::string & path, bool use_mmap) {
     mmap_base_ = mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd_, 0);
     if (mmap_base_ == MAP_FAILED) {
         mmap_base_ = nullptr;
-        close();
+        ::close(fd_);
+        fd_ = -1;
         return false;
     }
+    shards_.push_back({ path, fd_, mmap_base_, map_len, file_size_ });
 
     Reader r{ (const uint8_t *) mmap_base_, map_len, 0 };
     char magic[4];
@@ -690,6 +1298,7 @@ bool GgufFile::open(const std::string & path, bool use_mmap) {
     if (!use_mmap && mmap_base_) {
         munmap(mmap_base_, map_len);
         mmap_base_ = nullptr;
+        if (!shards_.empty()) { shards_[0].mmap_base = nullptr; shards_[0].map_len = 0; }
     }
     return true;
 }
@@ -701,24 +1310,32 @@ const GgufTensorInfo * GgufFile::find_tensor(const std::string & name) const {
 }
 
 const void * GgufFile::mapped_ptr(const GgufTensorInfo & ti) const {
-    if (!mmap_base_) return nullptr;
-    if (ti.abs_offset + ti.nbytes > file_size_) return nullptr;
-    return (const uint8_t *) mmap_base_ + ti.abs_offset;
+    if (ti.shard_idx < 0 || (size_t) ti.shard_idx >= shards_.size()) return nullptr;
+    const auto & s = shards_[(size_t) ti.shard_idx];
+    if (!s.mmap_base || ti.abs_offset + ti.nbytes > s.map_len) return nullptr;
+    return (const uint8_t *) s.mmap_base + ti.abs_offset;
 }
 
-bool GgufFile::read_slice(uint64_t abs_off, void * dst, size_t nbytes) const {
-    if (mmap_base_ && abs_off + nbytes <= file_size_) {
-        std::memcpy(dst, (const uint8_t *) mmap_base_ + abs_off, nbytes);
+bool GgufFile::read_slice(uint64_t abs_off, void * dst, size_t nbytes, int shard_idx) const {
+    if (shard_idx < 0 || (size_t) shard_idx >= shards_.size()) return false;
+    const auto & s = shards_[(size_t) shard_idx];
+    if (s.mmap_base && abs_off + nbytes <= s.map_len) {
+        std::memcpy(dst, (const uint8_t *) s.mmap_base + abs_off, nbytes);
         return true;
     }
     uint8_t * out = (uint8_t *) dst;
     size_t done = 0;
     while (done < nbytes) {
-        ssize_t n = ::pread(fd_, out + done, nbytes - done, (off_t) (abs_off + done));
+        ssize_t n = ::pread(s.fd, out + done, nbytes - done, (off_t) (abs_off + done));
         if (n <= 0) return false;
         done += (size_t) n;
     }
     return true;
+}
+
+bool GgufFile::read_tensor_slice(const GgufTensorInfo & ti, uint64_t rel_off, void * dst, size_t nbytes) const {
+    if (rel_off + nbytes > ti.nbytes) return false;
+    return read_slice(ti.abs_offset + rel_off, dst, nbytes, ti.shard_idx);
 }
 
 } // namespace rocmfpx

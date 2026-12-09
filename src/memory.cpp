@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 
@@ -251,12 +252,25 @@ bool MemoryManager::init(const MemoryPolicy & policy) {
             hipStreamCreateWithFlags(&dma_streams_[r], hipStreamNonBlocking) != hipSuccess) {
             return false;
         }
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+            std::string arch = prop.gcnArchName;
+            auto colon = arch.find(':');
+            if (colon != std::string::npos) arch.resize(colon);
+            stats_.gpu_arch[r] = arch;
+            stats_.gpu_name[r] = prop.name;
+            const char * env_uma = std::getenv("ROCMFPX_UMA");
+            const bool uma_env = (env_uma && std::atoi(env_uma) != 0);
+            stats_.gpu_is_uma[r] = (prop.integrated != 0) || policy_.force_uma || uma_env;
+        }
         size_t free_b = 0, total_b = 0;
         (void) hipMemGetInfo(&free_b, &total_b);
         if (policy_.vram_budget_mb > 0) {
             vram_limit_per_gpu_[r] = policy_.vram_budget_mb * 1024ull * 1024ull;
         } else {
-            vram_limit_per_gpu_[r] = (size_t) (double(free_b) * 0.85);
+            // Unified-memory APUs (Strix Point / Strix Halo / Gorgon) can safely utilize up to 90% of unified pool.
+            const double frac = stats_.gpu_is_uma[r] ? 0.90 : 0.85;
+            vram_limit_per_gpu_[r] = (size_t) (double(free_b) * frac);
         }
     }
     return true;
@@ -440,20 +454,22 @@ void MemoryManager::unswizzle_tile16(const uint8_t * src, uint8_t * dst,
     const auto tr = get_type_traits(type);
     const int64_t n_blocks_k = n_cols / tr.block_elems;
     const size_t  row_bytes  = (size_t) n_blocks_k * tr.block_bytes;
+    const int64_t n_tiles    = (n_rows + 15) / 16;
 
-    if (tr.is_trellis && (tr.block_bytes % 4 == 0) && (n_rows % 16 == 0)) {
+    if (tr.is_trellis && (tr.block_bytes % 4 == 0)) {
         const size_t n_words = tr.block_bytes / 4;
         const uint32_t * s32 = (const uint32_t *) src;
         uint32_t *       d32 = (uint32_t *) dst;
         const size_t row_words = (size_t) n_blocks_k * n_words;
-        for (int64_t t = 0; t < n_rows / 16; ++t) {
+        for (int64_t t = 0; t < n_tiles; ++t) {
             const uint32_t * st = s32 + (size_t) t * 16 * row_words;
             for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
                 const uint32_t * sb = st + (size_t) bk * n_words * 16;
                 for (size_t w = 0; w < n_words; ++w) {
                     const uint32_t * sw = sb + w * 16;
                     for (int r = 0; r < 16; ++r) {
-                        d32[(size_t) (t * 16 + r) * row_words + (size_t) bk * n_words + w] = sw[r];
+                        const int64_t rr = t * 16 + r;
+                        if (rr < n_rows) d32[(size_t) rr * row_words + (size_t) bk * n_words + w] = sw[r];
                     }
                 }
             }
@@ -461,74 +477,76 @@ void MemoryManager::unswizzle_tile16(const uint8_t * src, uint8_t * dst,
         return;
     }
 
-    if ((type == TensorType::Q4_0_ROCMI4 || type == TensorType::Q4_0_ROCMFP4_FAST) && (n_rows % 16 == 0)) {
+    if (type == TensorType::Q4_0_ROCMI4 || type == TensorType::Q4_0_ROCMFP4_FAST) {
         const size_t tile_blk_bytes = 16 * 17;
-        for (int64_t t = 0; t < n_rows / 16; ++t) {
+        for (int64_t t = 0; t < n_tiles; ++t) {
             const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
             for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
                 const uint8_t * sb = st + (size_t) bk * tile_blk_bytes;
                 const uint32_t * q32 = (const uint32_t *) sb;
                 const uint8_t *  sc  = sb + 256;
                 for (int r = 0; r < 16; ++r) {
-                    uint8_t * db = dst + (size_t) (t * 16 + r) * row_bytes + (size_t) bk * 17;
-                    uint32_t w[4] = { q32[0 * 16 + r], q32[1 * 16 + r], q32[2 * 16 + r], q32[3 * 16 + r] };
-                    std::memcpy(db, w, 16);
-                    db[16] = sc[r];
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 17;
+                        uint32_t w[4] = { q32[0 * 16 + r], q32[1 * 16 + r], q32[2 * 16 + r], q32[3 * 16 + r] };
+                        std::memcpy(db, w, 16);
+                        db[16] = sc[r];
+                    }
                 }
             }
         }
         return;
     }
 
-    // For Q8_0 (34B = 2B fp16 scale + 32B int8 qs): 16 rows x 1 K-block = 544 bytes:
-    //   [0..511]: 8 u32 words x 16 rows (100% 64B coalesced aligned loads!)
-    //   [512..543]: 16 u16 fp16 scales contiguous!
-    if (type == TensorType::Q8_0 && (n_rows % 16 == 0)) {
+    if (type == TensorType::Q8_0) {
         const size_t tile_blk_bytes = 16 * 34;
-        for (int64_t t = 0; t < n_rows / 16; ++t) {
-            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
             for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
-                uint8_t *  db  = dt + (size_t) bk * tile_blk_bytes;
-                uint32_t * q32 = (uint32_t *) db;
-                uint16_t * d16 = (uint16_t *) (db + 512);
+                const uint8_t *  sb  = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * q32 = (const uint32_t *) sb;
+                const uint16_t * d16 = (const uint16_t *) (sb + 512);
                 for (int r = 0; r < 16; ++r) {
-                    const uint8_t * sb = src + (size_t) (t * 16 + r) * row_bytes + (size_t) bk * 34;
-                    uint16_t d; std::memcpy(&d, sb, 2);
-                    d16[r] = d;
-                    uint32_t w[8]; std::memcpy(w, sb + 2, 32);
-                    for (int k = 0; k < 8; ++k) q32[k * 16 + r] = w[k];
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 34;
+                        uint16_t d = d16[r];
+                        std::memcpy(db, &d, 2);
+                        uint32_t w[8];
+                        for (int k = 0; k < 8; ++k) w[k] = q32[k * 16 + r];
+                        std::memcpy(db + 2, w, 32);
+                    }
                 }
             }
         }
         return;
     }
 
-    // For Q6_K (210B = 128B ql + 64B qh + 16B sc + 2B d): 16 rows x 1 K-block = 3360 bytes:
-    //   [0..2047]:    32 u32 ql x 16 rows (100% 64B coalesced!)
-    //   [2048..3071]: 16 u32 qh x 16 rows
-    //   [3072..3327]:  4 u32 sc x 16 rows
-    //   [3328..3359]: 16 u16 d
-    if (type == TensorType::Q6_K && (n_rows % 16 == 0)) {
+    if (type == TensorType::Q6_K) {
         const size_t tile_blk_bytes = 16 * 210;
-        for (int64_t t = 0; t < n_rows / 16; ++t) {
-            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
             for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
-                uint8_t *  db   = dt + (size_t) bk * tile_blk_bytes;
-                uint32_t * ql32 = (uint32_t *) db;
-                uint32_t * qh32 = (uint32_t *) (db + 2048);
-                uint32_t * sc32 = (uint32_t *) (db + 3072);
-                uint16_t * d16  = (uint16_t *) (db + 3328);
+                const uint8_t *  sb   = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * ql32 = (const uint32_t *) sb;
+                const uint32_t * qh32 = (const uint32_t *) (sb + 2048);
+                const uint32_t * sc32 = (const uint32_t *) (sb + 3072);
+                const uint16_t * d16  = (const uint16_t *) (sb + 3328);
                 for (int r = 0; r < 16; ++r) {
-                    const uint8_t * sb = src + (size_t) (t * 16 + r) * row_bytes + (size_t) bk * 210;
-                    uint32_t ql[32], qh[16], sc[4]; uint16_t d;
-                    std::memcpy(ql, sb,       128);
-                    std::memcpy(qh, sb + 128,  64);
-                    std::memcpy(sc, sb + 192,  16);
-                    std::memcpy(&d, sb + 208,   2);
-                    for (int k = 0; k < 32; ++k) ql32[k * 16 + r] = ql[k];
-                    for (int k = 0; k < 16; ++k) qh32[k * 16 + r] = qh[k];
-                    for (int k = 0; k <  4; ++k) sc32[k * 16 + r] = sc[k];
-                    d16[r] = d;
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 210;
+                        uint32_t ql[32], qh[16], sc[4];
+                        for (int k = 0; k < 32; ++k) ql[k] = ql32[k * 16 + r];
+                        for (int k = 0; k < 16; ++k) qh[k] = qh32[k * 16 + r];
+                        for (int k = 0; k <  4; ++k) sc[k] = sc32[k * 16 + r];
+                        uint16_t d = d16[r];
+                        std::memcpy(db,       ql, 128);
+                        std::memcpy(db + 128, qh,  64);
+                        std::memcpy(db + 192, sc,  16);
+                        std::memcpy(db + 208, &d,   2);
+                    }
                 }
             }
         }
@@ -581,12 +599,12 @@ bool MemoryManager::load_tensor(const GgufFile & file,
             const int64_t n_sc = sti->ne[0] * sti->ne[1] * sti->ne[2] * sti->ne[3];
             if (n_sc == 1 && sti->type == TensorType::F32) {
                 float sc = 1.0f;
-                if (file.read_slice(sti->abs_offset, &sc, sizeof(float))) {
+                if (file.read_tensor_slice(*sti, 0, &sc, sizeof(float))) {
                     out.tensor_scale = sc;
                 }
             } else if (n_sc > 1 && sti->type == TensorType::F32) {
                 float * h_sc = (float *) alloc_pinned((size_t) n_sc * sizeof(float));
-                if (h_sc && file.read_slice(sti->abs_offset, h_sc, (size_t) n_sc * sizeof(float))) {
+                if (h_sc && file.read_tensor_slice(*sti, 0, h_sc, (size_t) n_sc * sizeof(float))) {
                     out.expert_scales_host = h_sc;
                     float * d_sc = (float *) alloc_vram(out.device_id, (size_t) n_sc * sizeof(float));
                     if (d_sc && hipMemcpy(d_sc, h_sc, (size_t) n_sc * sizeof(float), hipMemcpyHostToDevice) == hipSuccess) {
@@ -605,114 +623,217 @@ bool MemoryManager::load_tensor(const GgufFile & file,
         return true;
     }
 
-    // Compute sharded slice for Tensor Parallelism.
+    // ZERO-CPU-PRESWIZZLE FAST PATH: tensor is already stored on disk in AMD_TILE16_SWIZ layout!
+    // Supports single-GPU direct mmap->VRAM DMA, TP column-parallel tile slicing, and TP row-parallel K-block slicing!
     std::vector<uint8_t> host_buf;
-    const uint8_t * raw_ptr = nullptr;
-    size_t slice_bytes = ti.nbytes;
-
-    if (world_size > 1 && shard_dim == 1 && ti.n_dims >= 2 && (ti.ne[1] % world_size == 0)) {
-        // Column-parallel output split: slice rows [r0 .. r1) per expert/plane.
-        const int64_t rows_local = ti.ne[1] / world_size;
-        const size_t  rb         = row_nbytes(ti.type, ti.ne[0]);
-        const int64_t n_planes   = ti.ne[2] * ti.ne[3];
-        out.ne[1] = rows_local;
-        slice_bytes = (size_t) n_planes * (size_t) rows_local * rb;
-        host_buf.resize(slice_bytes);
-        for (int64_t p = 0; p < n_planes; ++p) {
-            const uint64_t src_off = ti.abs_offset + ((size_t) p * (size_t) ti.ne[1] + (size_t) rank * (size_t) rows_local) * rb;
-            if (!file.read_slice(src_off, host_buf.data() + (size_t) p * (size_t) rows_local * rb, (size_t) rows_local * rb)) {
-                return false;
-            }
-        }
-        raw_ptr = host_buf.data();
-    } else if (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2 &&
-               ((ti.ne[0] / tr.block_elems) % world_size == 0)) {
-        // Row-parallel input split: slice K-columns [k0 .. k1) per row.
-        const int64_t cols_local = ti.ne[0] / world_size;
-        const size_t  rb_full    = row_nbytes(ti.type, ti.ne[0]);
-        const size_t  rb_local   = row_nbytes(ti.type, cols_local);
-        const int64_t n_rows     = ti.ne[1] * ti.ne[2] * ti.ne[3];
-        out.ne[0] = cols_local;
-        slice_bytes = (size_t) n_rows * rb_local;
-        host_buf.resize(slice_bytes);
-        const uint8_t * mapped = (const uint8_t *) file.mapped_ptr(ti);
-        for (int64_t r = 0; r < n_rows; ++r) {
-            const size_t src_off = (size_t) r * rb_full + (size_t) rank * rb_local;
-            if (mapped) {
-                std::memcpy(host_buf.data() + (size_t) r * rb_local, mapped + src_off, rb_local);
-            } else if (!file.read_slice(ti.abs_offset + src_off, host_buf.data() + (size_t) r * rb_local, rb_local)) {
-                return false;
-            }
-        }
-        raw_ptr = host_buf.data();
-    } else {
-        raw_ptr = (const uint8_t *) file.mapped_ptr(ti);
-        if (!raw_ptr) {
-            host_buf.resize(slice_bytes);
-            if (!file.read_slice(ti.abs_offset, host_buf.data(), slice_bytes)) return false;
-            raw_ptr = host_buf.data();
-        }
-    }
-
-    // Optional load-time AMD Tile-16 weight preswizzling for 2D/3D quantized ROCmFPX, Q8_0, and Q6_K weights.
     std::vector<uint8_t> swiz_buf;
-    const uint8_t * upload_ptr = raw_ptr;
-    if (allow_preswizzle && policy_.preswizzle_amd &&
+    const uint8_t * upload_ptr = nullptr;
+    size_t slice_bytes = ti.nbytes;
+    bool already_swizzled = false;
+
+    const bool want_swiz = allow_preswizzle && policy_.preswizzle_amd &&
         (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
          ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
          ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
          ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K) &&
-        ((ti.n_dims == 2 && out.ne[1] >= 16) || (ti.n_dims == 3 && (out.ne[1] % 16 == 0)))) {
-        const int64_t n_planes   = out.ne[2] * out.ne[3];
-        const size_t  rb         = row_nbytes(ti.type, out.ne[0]);
-        const int64_t rows_pad   = (out.ne[1] + 15) & ~15ll;
-        const size_t  plane_b_in = (size_t) out.ne[1] * rb;
-        const size_t  plane_b_sw = (size_t) rows_pad  * rb;
-        slice_bytes = (size_t) n_planes * plane_b_sw;
-        swiz_buf.resize(slice_bytes);
-        if (n_planes >= 16) {
-            const int n_thr = (int) std::min<int64_t>(16, n_planes);
-            std::vector<std::thread> workers;
-            workers.reserve((size_t) n_thr);
-            for (int tw = 0; tw < n_thr; ++tw) {
-                const int64_t p0 = n_planes * tw / n_thr;
-                const int64_t p1 = n_planes * (tw + 1) / n_thr;
-                workers.emplace_back([&, p0, p1]() {
-                    for (int64_t p = p0; p < p1; ++p) {
-                        preswizzle_tile16(raw_ptr + (size_t) p * plane_b_in,
-                                          swiz_buf.data() + (size_t) p * plane_b_sw,
-                                          ti.type, out.ne[1], out.ne[0]);
-                    }
-                });
-            }
-            for (auto & th : workers) th.join();
-        } else if (n_planes == 1 && out.ne[1] >= 1024 && (out.ne[1] % 16 == 0)) {
-            const int64_t n_tiles = out.ne[1] / 16;
-            const int n_thr = (int) std::min<int64_t>(16, n_tiles);
-            std::vector<std::thread> workers;
-            workers.reserve((size_t) n_thr);
-            for (int tw = 0; tw < n_thr; ++tw) {
-                const int64_t r0 = (n_tiles * tw / n_thr) * 16;
-                const int64_t r1 = (n_tiles * (tw + 1) / n_thr) * 16;
-                workers.emplace_back([&, r0, r1]() {
-                    if (r1 > r0) {
-                        preswizzle_tile16(raw_ptr + (size_t) r0 * rb,
-                                          swiz_buf.data() + (size_t) r0 * rb,
-                                          ti.type, r1 - r0, out.ne[0]);
-                    }
-                });
-            }
-            for (auto & th : workers) th.join();
-        } else {
+        ((ti.n_dims == 2 && ti.ne[1] >= 16) || (ti.n_dims == 3 && (ti.ne[1] % 16 == 0)));
+
+    if (ti.is_preswizzled && want_swiz) {
+        const uint8_t * mapped = (const uint8_t *) file.mapped_ptr(ti);
+        const int64_t n_planes = ti.ne[2] * ti.ne[3];
+        const size_t  rb_full  = row_nbytes(ti.type, ti.ne[0]);
+        const int64_t rows_pad_full = (ti.ne[1] + 15) & ~15ll;
+        const size_t  plane_sw_full = (size_t) rows_pad_full * rb_full;
+
+        if (world_size > 1 && shard_dim == 1 && ti.n_dims >= 2 &&
+            (ti.ne[1] % world_size == 0) && ((ti.ne[1] / world_size) % 16 == 0)) {
+            // Column-parallel TP slice on pre-swizzled tiles (100% contiguous per plane, ZERO preswizzling!).
+            const int64_t rows_local = ti.ne[1] / world_size;
+            const size_t  plane_loc  = (size_t) rows_local * rb_full;
+            out.ne[1]   = rows_local;
+            slice_bytes = (size_t) n_planes * plane_loc;
+            host_buf.resize(slice_bytes);
             for (int64_t p = 0; p < n_planes; ++p) {
-                preswizzle_tile16(raw_ptr + (size_t) p * plane_b_in,
-                                  swiz_buf.data() + (size_t) p * plane_b_sw,
-                                  ti.type, out.ne[1], out.ne[0]);
+                const uint64_t rel_off = (uint64_t) ((size_t) p * plane_sw_full + (size_t) rank * plane_loc);
+                if (mapped) {
+                    std::memcpy(host_buf.data() + (size_t) p * plane_loc, mapped + rel_off, plane_loc);
+                } else if (!file.read_tensor_slice(ti, rel_off, host_buf.data() + (size_t) p * plane_loc, plane_loc)) {
+                    return false;
+                }
             }
+            upload_ptr       = host_buf.data();
+            already_swizzled = true;
+        } else if (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2 &&
+                   ((ti.ne[0] / tr.block_elems) % world_size == 0)) {
+            // Row-parallel TP slice along K-blocks inside each 16-row tile (ZERO preswizzling!).
+            const int64_t cols_local = ti.ne[0] / world_size;
+            const int64_t n_tiles    = rows_pad_full / 16;
+            const size_t  tile_full  = 16 * rb_full;
+            const size_t  tile_loc   = 16 * row_nbytes(ti.type, cols_local);
+            const int64_t tot_tiles  = n_planes * n_tiles;
+            out.ne[0]   = cols_local;
+            slice_bytes = (size_t) tot_tiles * tile_loc;
+            host_buf.resize(slice_bytes);
+            for (int64_t t = 0; t < tot_tiles; ++t) {
+                const uint64_t rel_off = (uint64_t) ((size_t) t * tile_full + (size_t) rank * tile_loc);
+                if (mapped) {
+                    std::memcpy(host_buf.data() + (size_t) t * tile_loc, mapped + rel_off, tile_loc);
+                } else if (!file.read_tensor_slice(ti, rel_off, host_buf.data() + (size_t) t * tile_loc, tile_loc)) {
+                    return false;
+                }
+            }
+            upload_ptr       = host_buf.data();
+            already_swizzled = true;
+        } else if (world_size <= 1 || shard_dim < 0 ||
+                   (shard_dim == 1 && ti.ne[1] % world_size != 0) ||
+                   (shard_dim == 0 && (ti.ne[0] / tr.block_elems) % world_size != 0)) {
+            // Replicated or Single-GPU: DIRECT mmap -> VRAM hipMemcpy! ZERO CPU copy, ZERO preswizzling!
+            slice_bytes = ti.nbytes;
+            if (mapped) {
+                upload_ptr = mapped;
+            } else {
+                host_buf.resize(slice_bytes);
+                if (!file.read_tensor_slice(ti, 0, host_buf.data(), slice_bytes)) return false;
+                upload_ptr = host_buf.data();
+            }
+            already_swizzled = true;
         }
-        upload_ptr = swiz_buf.data();
+    }
+
+    if (already_swizzled) {
         out.layout = WeightLayout::AMD_TILE16_SWIZ;
         ++stats_.preswizzled_tensors;
+    } else {
+        // Standard GGUF / row-major load path (or fallback unswizzle if on-disk swizzled tensor needs odd split/raw).
+        std::vector<uint8_t> unswiz_full;
+        const uint8_t * unswiz_src = nullptr;
+        if (ti.is_preswizzled) {
+            const int64_t n_planes = ti.ne[2] * ti.ne[3];
+            const size_t  rb       = row_nbytes(ti.type, ti.ne[0]);
+            const int64_t rows_pad = (ti.ne[1] + 15) & ~15ll;
+            const size_t  plane_sw = (size_t) rows_pad * rb;
+            const size_t  plane_rw = (size_t) ti.ne[1] * rb;
+            std::vector<uint8_t> tmp_sw;
+            const uint8_t * sw_p = (const uint8_t *) file.mapped_ptr(ti);
+            if (!sw_p) {
+                tmp_sw.resize(ti.nbytes);
+                if (!file.read_tensor_slice(ti, 0, tmp_sw.data(), ti.nbytes)) return false;
+                sw_p = tmp_sw.data();
+            }
+            unswiz_full.resize((size_t) n_planes * plane_rw);
+            for (int64_t p = 0; p < n_planes; ++p) {
+                unswizzle_tile16(sw_p + (size_t) p * plane_sw,
+                                 unswiz_full.data() + (size_t) p * plane_rw,
+                                 ti.type, ti.ne[1], ti.ne[0]);
+            }
+            unswiz_src = unswiz_full.data();
+        }
+
+        const uint8_t * raw_ptr = nullptr;
+        const uint8_t * src_base = unswiz_src ? unswiz_src : (const uint8_t *) file.mapped_ptr(ti);
+        slice_bytes = unswiz_src ? unswiz_full.size() : ti.nbytes;
+
+        if (world_size > 1 && shard_dim == 1 && ti.n_dims >= 2 && (ti.ne[1] % world_size == 0)) {
+            const int64_t rows_local = ti.ne[1] / world_size;
+            const size_t  rb         = row_nbytes(ti.type, ti.ne[0]);
+            const int64_t n_planes   = ti.ne[2] * ti.ne[3];
+            out.ne[1] = rows_local;
+            slice_bytes = (size_t) n_planes * (size_t) rows_local * rb;
+            host_buf.resize(slice_bytes);
+            for (int64_t p = 0; p < n_planes; ++p) {
+                const size_t rel_off = ((size_t) p * (size_t) ti.ne[1] + (size_t) rank * (size_t) rows_local) * rb;
+                if (src_base) {
+                    std::memcpy(host_buf.data() + (size_t) p * (size_t) rows_local * rb, src_base + rel_off, (size_t) rows_local * rb);
+                } else if (!file.read_tensor_slice(ti, rel_off, host_buf.data() + (size_t) p * (size_t) rows_local * rb, (size_t) rows_local * rb)) {
+                    return false;
+                }
+            }
+            raw_ptr = host_buf.data();
+        } else if (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2 &&
+                   ((ti.ne[0] / tr.block_elems) % world_size == 0)) {
+            const int64_t cols_local = ti.ne[0] / world_size;
+            const size_t  rb_full    = row_nbytes(ti.type, ti.ne[0]);
+            const size_t  rb_local   = row_nbytes(ti.type, cols_local);
+            const int64_t n_rows     = ti.ne[1] * ti.ne[2] * ti.ne[3];
+            out.ne[0] = cols_local;
+            slice_bytes = (size_t) n_rows * rb_local;
+            host_buf.resize(slice_bytes);
+            for (int64_t r = 0; r < n_rows; ++r) {
+                const size_t rel_off = (size_t) r * rb_full + (size_t) rank * rb_local;
+                if (src_base) {
+                    std::memcpy(host_buf.data() + (size_t) r * rb_local, src_base + rel_off, rb_local);
+                } else if (!file.read_tensor_slice(ti, rel_off, host_buf.data() + (size_t) r * rb_local, rb_local)) {
+                    return false;
+                }
+            }
+            raw_ptr = host_buf.data();
+        } else {
+            raw_ptr = src_base;
+            if (!raw_ptr) {
+                host_buf.resize(slice_bytes);
+                if (!file.read_tensor_slice(ti, 0, host_buf.data(), slice_bytes)) return false;
+                raw_ptr = host_buf.data();
+            }
+        }
+
+        upload_ptr = raw_ptr;
+        if (allow_preswizzle && policy_.preswizzle_amd &&
+            (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
+             ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
+             ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
+             ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K) &&
+            ((ti.n_dims == 2 && out.ne[1] >= 16) || (ti.n_dims == 3 && (out.ne[1] % 16 == 0)))) {
+            const int64_t n_planes   = out.ne[2] * out.ne[3];
+            const size_t  rb         = row_nbytes(ti.type, out.ne[0]);
+            const int64_t rows_pad   = (out.ne[1] + 15) & ~15ll;
+            const size_t  plane_b_in = (size_t) out.ne[1] * rb;
+            const size_t  plane_b_sw = (size_t) rows_pad  * rb;
+            slice_bytes = (size_t) n_planes * plane_b_sw;
+            swiz_buf.resize(slice_bytes);
+            if (n_planes >= 16) {
+                const int n_thr = (int) std::min<int64_t>(16, n_planes);
+                std::vector<std::thread> workers;
+                workers.reserve((size_t) n_thr);
+                for (int tw = 0; tw < n_thr; ++tw) {
+                    const int64_t p0 = n_planes * tw / n_thr;
+                    const int64_t p1 = n_planes * (tw + 1) / n_thr;
+                    workers.emplace_back([&, p0, p1]() {
+                        for (int64_t p = p0; p < p1; ++p) {
+                            preswizzle_tile16(raw_ptr + (size_t) p * plane_b_in,
+                                              swiz_buf.data() + (size_t) p * plane_b_sw,
+                                              ti.type, out.ne[1], out.ne[0]);
+                        }
+                    });
+                }
+                for (auto & th : workers) th.join();
+            } else if (n_planes == 1 && out.ne[1] >= 1024 && (out.ne[1] % 16 == 0)) {
+                const int64_t n_tiles = out.ne[1] / 16;
+                const int n_thr = (int) std::min<int64_t>(16, n_tiles);
+                std::vector<std::thread> workers;
+                workers.reserve((size_t) n_thr);
+                for (int tw = 0; tw < n_thr; ++tw) {
+                    const int64_t r0 = (n_tiles * tw / n_thr) * 16;
+                    const int64_t r1 = (n_tiles * (tw + 1) / n_thr) * 16;
+                    workers.emplace_back([&, r0, r1]() {
+                        if (r1 > r0) {
+                            preswizzle_tile16(raw_ptr + (size_t) r0 * rb,
+                                              swiz_buf.data() + (size_t) r0 * rb,
+                                              ti.type, r1 - r0, out.ne[0]);
+                        }
+                    });
+                }
+                for (auto & th : workers) th.join();
+            } else {
+                for (int64_t p = 0; p < n_planes; ++p) {
+                    preswizzle_tile16(raw_ptr + (size_t) p * plane_b_in,
+                                      swiz_buf.data() + (size_t) p * plane_b_sw,
+                                      ti.type, out.ne[1], out.ne[0]);
+                }
+            }
+            upload_ptr = swiz_buf.data();
+            out.layout = WeightLayout::AMD_TILE16_SWIZ;
+            ++stats_.preswizzled_tensors;
+        }
     }
 
     out.nbytes = slice_bytes;
@@ -799,91 +920,168 @@ bool MemoryManager::load_tensor_ranges(const GgufFile & file,
             const int64_t n_sc = sti->ne[0] * sti->ne[1] * sti->ne[2] * sti->ne[3];
             if (n_sc == 1 && sti->type == TensorType::F32) {
                 float sc = 1.0f;
-                if (file.read_slice(sti->abs_offset, &sc, sizeof(float))) out.tensor_scale = sc;
+                if (file.read_tensor_slice(*sti, 0, &sc, sizeof(float))) out.tensor_scale = sc;
             }
         }
     }
 
     std::vector<uint8_t> host_buf;
-    const uint8_t * mapped = (const uint8_t *) file.mapped_ptr(ti);
-    size_t slice_bytes = 0;
-
-    if (shard_dim == 1 && ti.n_dims == 2) {
-        const size_t rb = row_nbytes(ti.type, ti.ne[0]);
-        out.ne[1] = tot_len;
-        slice_bytes = (size_t) tot_len * rb;
-        host_buf.resize(slice_bytes);
-        size_t dst_off = 0;
-        for (const auto & rg : ranges) {
-            const size_t nbytes_rg = (size_t) rg.second * rb;
-            const size_t src_off   = (size_t) rg.first * rb;
-            if (mapped) {
-                std::memcpy(host_buf.data() + dst_off, mapped + src_off, nbytes_rg);
-            } else if (!file.read_slice(ti.abs_offset + src_off, host_buf.data() + dst_off, nbytes_rg)) {
-                return false;
-            }
-            dst_off += nbytes_rg;
-        }
-    } else if (shard_dim == 0 && ti.n_dims == 1) {
-        const size_t eb = (ti.type == TensorType::F32) ? 4u : 2u;
-        out.ne[0] = tot_len;
-        slice_bytes = (size_t) tot_len * eb;
-        host_buf.resize(slice_bytes);
-        size_t dst_off = 0;
-        for (const auto & rg : ranges) {
-            const size_t nbytes_rg = (size_t) rg.second * eb;
-            const size_t src_off   = (size_t) rg.first * eb;
-            if (mapped) {
-                std::memcpy(host_buf.data() + dst_off, mapped + src_off, nbytes_rg);
-            } else if (!file.read_slice(ti.abs_offset + src_off, host_buf.data() + dst_off, nbytes_rg)) {
-                return false;
-            }
-            dst_off += nbytes_rg;
-        }
-    } else if (shard_dim == 0 && ti.n_dims == 2) {
-        for (const auto & rg : ranges) {
-            if ((rg.first % tr.block_elems != 0) || (rg.second % tr.block_elems != 0)) return false;
-        }
-        const size_t rb_full  = row_nbytes(ti.type, ti.ne[0]);
-        const size_t rb_local = row_nbytes(ti.type, tot_len);
-        const int64_t n_rows  = ti.ne[1];
-        out.ne[0] = tot_len;
-        slice_bytes = (size_t) n_rows * rb_local;
-        host_buf.resize(slice_bytes);
-        for (int64_t r = 0; r < n_rows; ++r) {
-            size_t dst_col = 0;
-            for (const auto & rg : ranges) {
-                const size_t off_b = row_nbytes(ti.type, rg.first);
-                const size_t len_b = row_nbytes(ti.type, rg.second);
-                const size_t src_off = (size_t) r * rb_full + off_b;
-                if (mapped) {
-                    std::memcpy(host_buf.data() + (size_t) r * rb_local + dst_col, mapped + src_off, len_b);
-                } else if (!file.read_slice(ti.abs_offset + src_off, host_buf.data() + (size_t) r * rb_local + dst_col, len_b)) {
-                    return false;
-                }
-                dst_col += len_b;
-            }
-        }
-    } else {
-        return false;
-    }
-
-    // Optional AMD Tile-16 weight preswizzling
     std::vector<uint8_t> swiz_buf;
-    const uint8_t * upload_ptr = host_buf.data();
-    if (allow_preswizzle && policy_.preswizzle_amd && ti.n_dims == 2 && out.ne[1] >= 16 &&
+    const uint8_t * mapped = (const uint8_t *) file.mapped_ptr(ti);
+    const uint8_t * upload_ptr = nullptr;
+    size_t slice_bytes = 0;
+    bool already_swizzled = false;
+
+    const bool want_swiz_r = allow_preswizzle && policy_.preswizzle_amd && ti.n_dims == 2 &&
         (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
          ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
          ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
-         ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K)) {
-        const size_t  rb       = row_nbytes(ti.type, out.ne[0]);
-        const int64_t rows_pad = (out.ne[1] + 15) & ~15ll;
-        slice_bytes = (size_t) rows_pad * rb;
-        swiz_buf.resize(slice_bytes);
-        preswizzle_tile16(host_buf.data(), swiz_buf.data(), ti.type, out.ne[1], out.ne[0]);
-        upload_ptr = swiz_buf.data();
+         ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K);
+
+    // Zero-CPU-preswizzle range gather for pre-swizzled tensors on disk!
+    if (ti.is_preswizzled && want_swiz_r) {
+        bool aligned16 = (shard_dim == 1 && tot_len >= 16);
+        if (aligned16) {
+            for (const auto & rg : ranges) {
+                if ((rg.first % 16 != 0) || (rg.second % 16 != 0)) { aligned16 = false; break; }
+            }
+        }
+        bool aligned_k = (shard_dim == 0 && ti.ne[1] >= 16);
+        if (aligned_k) {
+            for (const auto & rg : ranges) {
+                if ((rg.first % tr.block_elems != 0) || (rg.second % tr.block_elems != 0)) { aligned_k = false; break; }
+            }
+        }
+        if (aligned16) {
+            const size_t rb = row_nbytes(ti.type, ti.ne[0]);
+            out.ne[1]   = tot_len;
+            slice_bytes = (size_t) tot_len * rb;
+            host_buf.resize(slice_bytes);
+            size_t dst_off = 0;
+            for (const auto & rg : ranges) {
+                const size_t nbytes_rg = (size_t) rg.second * rb;
+                const size_t src_off   = (size_t) rg.first * rb;
+                if (mapped) std::memcpy(host_buf.data() + dst_off, mapped + src_off, nbytes_rg);
+                else if (!file.read_tensor_slice(ti, src_off, host_buf.data() + dst_off, nbytes_rg)) return false;
+                dst_off += nbytes_rg;
+            }
+            upload_ptr = host_buf.data();
+            already_swizzled = true;
+        } else if (aligned_k) {
+            const int64_t rows_pad = (ti.ne[1] + 15) & ~15ll;
+            const int64_t n_tiles  = rows_pad / 16;
+            const size_t tile_full = 16 * row_nbytes(ti.type, ti.ne[0]);
+            const size_t tile_loc  = 16 * row_nbytes(ti.type, tot_len);
+            out.ne[0]   = tot_len;
+            slice_bytes = (size_t) n_tiles * tile_loc;
+            host_buf.resize(slice_bytes);
+            for (int64_t t = 0; t < n_tiles; ++t) {
+                size_t dst_col = 0;
+                for (const auto & rg : ranges) {
+                    const size_t off_b = 16 * row_nbytes(ti.type, rg.first);
+                    const size_t len_b = 16 * row_nbytes(ti.type, rg.second);
+                    const size_t src_off = (size_t) t * tile_full + off_b;
+                    if (mapped) std::memcpy(host_buf.data() + (size_t) t * tile_loc + dst_col, mapped + src_off, len_b);
+                    else if (!file.read_tensor_slice(ti, src_off, host_buf.data() + (size_t) t * tile_loc + dst_col, len_b)) return false;
+                    dst_col += len_b;
+                }
+            }
+            upload_ptr = host_buf.data();
+            already_swizzled = true;
+        }
+    }
+
+    if (already_swizzled) {
         out.layout = WeightLayout::AMD_TILE16_SWIZ;
         ++stats_.preswizzled_tensors;
+    } else {
+        std::vector<uint8_t> unswiz_full;
+        const uint8_t * src_base = mapped;
+        if (ti.is_preswizzled) {
+            std::vector<uint8_t> tmp_sw;
+            const uint8_t * sw_p = mapped;
+            if (!sw_p) {
+                tmp_sw.resize(ti.nbytes);
+                if (!file.read_tensor_slice(ti, 0, tmp_sw.data(), ti.nbytes)) return false;
+                sw_p = tmp_sw.data();
+            }
+            const size_t rb = row_nbytes(ti.type, ti.ne[0]);
+            unswiz_full.resize((size_t) ti.ne[1] * rb);
+            unswizzle_tile16(sw_p, unswiz_full.data(), ti.type, ti.ne[1], ti.ne[0]);
+            src_base = unswiz_full.data();
+        }
+
+        if (shard_dim == 1 && ti.n_dims == 2) {
+            const size_t rb = row_nbytes(ti.type, ti.ne[0]);
+            out.ne[1] = tot_len;
+            slice_bytes = (size_t) tot_len * rb;
+            host_buf.resize(slice_bytes);
+            size_t dst_off = 0;
+            for (const auto & rg : ranges) {
+                const size_t nbytes_rg = (size_t) rg.second * rb;
+                const size_t src_off   = (size_t) rg.first * rb;
+                if (src_base) {
+                    std::memcpy(host_buf.data() + dst_off, src_base + src_off, nbytes_rg);
+                } else if (!file.read_tensor_slice(ti, src_off, host_buf.data() + dst_off, nbytes_rg)) {
+                    return false;
+                }
+                dst_off += nbytes_rg;
+            }
+        } else if (shard_dim == 0 && ti.n_dims == 1) {
+            const size_t eb = (ti.type == TensorType::F32) ? 4u : 2u;
+            out.ne[0] = tot_len;
+            slice_bytes = (size_t) tot_len * eb;
+            host_buf.resize(slice_bytes);
+            size_t dst_off = 0;
+            for (const auto & rg : ranges) {
+                const size_t nbytes_rg = (size_t) rg.second * eb;
+                const size_t src_off   = (size_t) rg.first * eb;
+                if (src_base) {
+                    std::memcpy(host_buf.data() + dst_off, src_base + src_off, nbytes_rg);
+                } else if (!file.read_tensor_slice(ti, src_off, host_buf.data() + dst_off, nbytes_rg)) {
+                    return false;
+                }
+                dst_off += nbytes_rg;
+            }
+        } else if (shard_dim == 0 && ti.n_dims == 2) {
+            for (const auto & rg : ranges) {
+                if ((rg.first % tr.block_elems != 0) || (rg.second % tr.block_elems != 0)) return false;
+            }
+            const size_t rb_full  = row_nbytes(ti.type, ti.ne[0]);
+            const size_t rb_local = row_nbytes(ti.type, tot_len);
+            const int64_t n_rows  = ti.ne[1];
+            out.ne[0] = tot_len;
+            slice_bytes = (size_t) n_rows * rb_local;
+            host_buf.resize(slice_bytes);
+            for (int64_t r = 0; r < n_rows; ++r) {
+                size_t dst_col = 0;
+                for (const auto & rg : ranges) {
+                    const size_t off_b = row_nbytes(ti.type, rg.first);
+                    const size_t len_b = row_nbytes(ti.type, rg.second);
+                    const size_t src_off = (size_t) r * rb_full + off_b;
+                    if (src_base) {
+                        std::memcpy(host_buf.data() + (size_t) r * rb_local + dst_col, src_base + src_off, len_b);
+                    } else if (!file.read_tensor_slice(ti, src_off, host_buf.data() + (size_t) r * rb_local + dst_col, len_b)) {
+                        return false;
+                    }
+                    dst_col += len_b;
+                }
+            }
+        } else {
+            return false;
+        }
+
+        upload_ptr = host_buf.data();
+        if (want_swiz_r && out.ne[1] >= 16) {
+            const size_t  rb       = row_nbytes(ti.type, out.ne[0]);
+            const int64_t rows_pad = (out.ne[1] + 15) & ~15ll;
+            slice_bytes = (size_t) rows_pad * rb;
+            swiz_buf.resize(slice_bytes);
+            preswizzle_tile16(host_buf.data(), swiz_buf.data(), ti.type, out.ne[1], out.ne[0]);
+            upload_ptr = swiz_buf.data();
+            out.layout = WeightLayout::AMD_TILE16_SWIZ;
+            ++stats_.preswizzled_tensors;
+        }
     }
 
     out.nbytes = slice_bytes;

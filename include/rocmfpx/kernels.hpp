@@ -6,12 +6,21 @@
 #include <rocblas/rocblas.h>
 
 #include <cstdint>
+#include <string>
 
 namespace rocmfpx {
 
 // Reusable per-GPU kernel workspace (dequant BF16 staging, rocBLAS handle, MoE sorting scratch).
 struct KernelContext {
     int             device_id         = 0;
+    std::string     arch_name;         // e.g. "gfx1201", "gfx1151", "gfx1100", "gfx1030"
+    std::string     device_name;       // e.g. "AMD Radeon AI PRO R9700"
+    int             gfx_major         = 0;
+    int             gfx_minor         = 0;
+    bool            is_gfx12          = false; // RDNA4 (gfx1200/1201): native WMMA i8/bf16/f16
+    bool            is_gfx11          = false; // RDNA3 / Strix / Halo / Gorgon (gfx110x/115x)
+    bool            is_gfx10          = false; // RDNA2 (gfx103x)
+    bool            is_uma            = false; // Integrated unified-memory APU (Strix Point/Halo/Gorgon)
     rocblas_handle  blas              = nullptr;
     uint16_t *      bf16_weight_buf   = nullptr; // Reusable BF16 scratch for streaming prefill GEMM
     size_t          bf16_weight_elems = 0;

@@ -107,8 +107,12 @@ __device__ __constant__ int8_t c_fp4_e2m1_x2[16] = {
 };
 
 __device__ __forceinline__ int dev_sdot4(int a, int b, int c) {
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
 #else
     return c + (int)(int8_t)(a & 0xFF) * (int)(int8_t)(b & 0xFF)
              + (int)(int8_t)((a >> 8) & 0xFF) * (int)(int8_t)((b >> 8) & 0xFF)
@@ -3772,6 +3776,87 @@ __global__ void k_flash_attention(const float * __restrict__ q,
         const float w     = expf(dot - m_new);
         l_sum = l_sum * alpha + w;
         for (int i = 0; i < n_per_lane; ++i) o_reg[i] = o_reg[i] * alpha + w * dev_fp16_bits_to_f32(vp[i * WAVE_SIZE + lane]);
+        m_max = m_new;
+    }
+
+    __shared__ float s_m[NWARPS];
+    __shared__ float s_l[NWARPS];
+    __shared__ float s_o[NWARPS][256];
+    if (lane == 0) { s_m[warp] = m_max; s_l[warp] = l_sum; }
+    for (int i = 0; i < n_per_lane; ++i) s_o[warp][i * WAVE_SIZE + lane] = o_reg[i];
+    __syncthreads();
+
+    if (warp == 0) {
+        float mg = -1e30f;
+        for (int w = 0; w < NWARPS; ++w) mg = fmaxf(mg, s_m[w]);
+        float lg = 0.0f;
+        float og[8] = { 0 };
+        for (int w = 0; w < NWARPS; ++w) {
+            if (s_l[w] > 0.0f) {
+                const float fac = expf(s_m[w] - mg);
+                lg += s_l[w] * fac;
+                for (int i = 0; i < n_per_lane; ++i) og[i] += s_o[w][i * WAVE_SIZE + lane] * fac;
+            }
+        }
+        const float inv_l = lg > 0.0f ? (1.0f / lg) : 0.0f;
+        float * oh = out + (tok * n_head + h) * head_dim;
+        for (int i = 0; i < n_per_lane; ++i) oh[i * WAVE_SIZE + lane] = og[i] * inv_l;
+    }
+}
+
+// Portable Wave32 Q8_0-KV FlashAttention fallback (for RDNA2/RDNA3/Strix/Halo/Gorgon and arbitrary head_dim).
+__global__ void k_flash_attention_q8_fallback(const float * __restrict__ q,
+                                              const int8_t * __restrict__ k_q,
+                                              const uint16_t * __restrict__ k_s,
+                                              const int8_t * __restrict__ v_q,
+                                              const uint16_t * __restrict__ v_s,
+                                              float * __restrict__ out,
+                                              int64_t pos_start_arg, const int32_t * __restrict__ d_pos,
+                                              int64_t n_head, int64_t n_head_kv,
+                                              int64_t head_dim, int64_t max_seq, float scale) {
+    constexpr int NWARPS = 8;
+    const int64_t pos_start = d_pos ? (int64_t) (*d_pos) : pos_start_arg;
+    const int64_t tok    = blockIdx.y;
+    const int64_t h      = blockIdx.x;
+    const int64_t h_kv   = h / (n_head / n_head_kv);
+    const int64_t kv_len = min(pos_start + tok + 1, max_seq);
+    const int64_t nblk_d = head_dim / 32;
+
+    const float *    qh      = q + (tok * n_head + h) * head_dim;
+    const int8_t *   kq_base = k_q + h_kv * max_seq * head_dim;
+    const uint16_t * ks_base = k_s + h_kv * max_seq * nblk_d;
+    const int8_t *   vq_base = v_q + h_kv * max_seq * head_dim;
+    const uint16_t * vs_base = v_s + h_kv * max_seq * nblk_d;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int n_per_lane = (int) (head_dim / WAVE_SIZE);
+
+    float q_reg[8] = { 0 };
+    float o_reg[8] = { 0 };
+    for (int i = 0; i < n_per_lane; ++i) q_reg[i] = qh[i * WAVE_SIZE + lane];
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    for (int64_t p = warp; p < kv_len; p += NWARPS) {
+        const int8_t *   kp = kq_base + p * head_dim;
+        const uint16_t * ks = ks_base + p * nblk_d;
+        const int8_t *   vp = vq_base + p * head_dim;
+        const uint16_t * vs = vs_base + p * nblk_d;
+        float dot = 0.0f;
+        for (int i = 0; i < n_per_lane; ++i) {
+            const float dk = dev_fp16_bits_to_f32(ks[i]);
+            dot += q_reg[i] * ((float) kp[i * WAVE_SIZE + lane] * dk);
+        }
+        dot = __shfl(dev_warp_reduce_sum(dot), 0, WAVE_SIZE) * scale;
+        const float m_new = fmaxf(m_max, dot);
+        const float alpha = expf(m_max - m_new);
+        const float w     = expf(dot - m_new);
+        l_sum = l_sum * alpha + w;
+        for (int i = 0; i < n_per_lane; ++i) {
+            const float dv = dev_fp16_bits_to_f32(vs[i]);
+            o_reg[i] = o_reg[i] * alpha + w * ((float) vp[i * WAVE_SIZE + lane] * dv);
+        }
         m_max = m_new;
     }
 
@@ -9930,6 +10015,33 @@ bool KernelContext::init(int dev, size_t max_weight_elems, size_t max_act_elems,
     destroy();
     device_id = dev;
     if (hipSetDevice(dev) != hipSuccess) return false;
+
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+        arch_name = prop.gcnArchName;
+        auto colon = arch_name.find(':');
+        if (colon != std::string::npos) arch_name.resize(colon);
+        device_name = prop.name;
+        gfx_major = prop.major;
+        gfx_minor = prop.minor;
+        // Parse gfxNNMM accurately even when HIP reports legacy prop.major/minor.
+        if (arch_name.rfind("gfx12", 0) == 0) {
+            gfx_major = 12;
+            gfx_minor = (arch_name.size() >= 6 && arch_name[5] >= '0' && arch_name[5] <= '9') ? (arch_name[5] - '0') : 0;
+        } else if (arch_name.rfind("gfx11", 0) == 0) {
+            gfx_major = 11;
+            gfx_minor = (arch_name.size() >= 6 && arch_name[5] >= '0' && arch_name[5] <= '9') ? (arch_name[5] - '0') : 0;
+        } else if (arch_name.rfind("gfx10", 0) == 0) {
+            gfx_major = 10;
+            gfx_minor = (arch_name.size() >= 6 && arch_name[5] >= '0' && arch_name[5] <= '9') ? (arch_name[5] - '0') : 3;
+        }
+        is_gfx12 = (gfx_major == 12);
+        is_gfx11 = (gfx_major == 11);
+        is_gfx10 = (gfx_major == 10);
+        const char * env_uma = std::getenv("ROCMFPX_UMA");
+        is_uma = (prop.integrated != 0) || (env_uma && std::atoi(env_uma) != 0);
+    }
+
     if (rocblas_create_handle(&blas) != rocblas_status_success) return false;
     (void) rocblas_set_stream(blas, stream);
 
@@ -10549,9 +10661,9 @@ void launch_linear(KernelContext & kctx,
                     hipLaunchKernelGGL((k_gemm_trellis_tn_q8<4u>), dim3(tiles_m, gy), dim3(32, 4), 0, stream, (const uint32_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
                     return;
                 case TensorType::Q4_0_ROCMI4:
-                    if (M >= 4096)      hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_t16<false, 4>), dim3((tiles_m + 3) / 4, 1u), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
-                    else if (M >= 256)  hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_t16<false, 2>), dim3((tiles_m + 1) / 2, 1u), dim3(32, 2), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
-                    else                hipLaunchKernelGGL(k_gemm_rocmi4_tn_q8, dim3(tiles_m, gy), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
+                    if (kctx.is_gfx12 && M >= 4096)     hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_t16<false, 4>), dim3((tiles_m + 3) / 4, 1u), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
+                    else if (kctx.is_gfx12 && M >= 256) hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_t16<false, 2>), dim3((tiles_m + 1) / 2, 1u), dim3(32, 2), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
+                    else                                hipLaunchKernelGGL(k_gemm_rocmi4_tn_q8, dim3(tiles_m, gy), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
                     return;
                 case TensorType::Q6_K:
                     if (swiz && M >= 65536 && n_tokens >= 5) hipLaunchKernelGGL((k_gemm_q6k_swiz_tn_q8_nosync<8>), dim3((tiles_m + 3) / 4, (uint32_t) ((n_tokens + 7) / 8)), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
@@ -10560,10 +10672,10 @@ void launch_linear(KernelContext & kctx,
                     else                                     hipLaunchKernelGGL(k_gemm_q6k_tn_q8, dim3((uint32_t) ((M + 3) / 4), gy), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
                     return;
                 case TensorType::Q8_0:
-                    if (swiz && M >= 4096)     hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_t16<true, 4>), dim3((tiles_m + 3) / 4, 1u), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
-                    else if (swiz && M >= 256) hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_t16<true, 2>), dim3((tiles_m + 1) / 2, 1u), dim3(32, 2), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
-                    else if (swiz)             hipLaunchKernelGGL(k_gemm_q8_swiz_tn_q8, dim3(tiles_m, gy), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
-                    else                       hipLaunchKernelGGL((k_gemm_q8_tn_q8<false>), dim3((uint32_t) ((M + 3) / 4), gy), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
+                    if (kctx.is_gfx12 && swiz && M >= 4096)     hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_t16<true, 4>), dim3((tiles_m + 3) / 4, 1u), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
+                    else if (kctx.is_gfx12 && swiz && M >= 256) hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_t16<true, 2>), dim3((tiles_m + 1) / 2, 1u), dim3(32, 2), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
+                    else if (swiz)                              hipLaunchKernelGGL(k_gemm_q8_swiz_tn_q8, dim3(tiles_m, gy), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
+                    else                                        hipLaunchKernelGGL((k_gemm_q8_tn_q8<false>), dim3((uint32_t) ((M + 3) / 4), gy), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
                     return;
                 case TensorType::Q8_0_ROCMFPX:
                     hipLaunchKernelGGL((k_gemm_q8_tn_q8<true>), dim3((uint32_t) ((M + 3) / 4), gy), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
@@ -10875,6 +10987,7 @@ bool launch_moe_ffn(KernelContext & kctx,
                                 W_down_exps.type == TensorType::Q3_T_ROCMFPX ||
                                 W_down_exps.type == TensorType::Q4_T_ROCMFPX);
     const bool wmma_i8_moe_ok =
+        kctx.is_gfx12 &&
         (n_tokens >= 17) && (n_experts <= 512) &&
         (kctx.moe_inv_idx != nullptr && kctx.moe_batch_eids != nullptr && kctx.moe_batch_meta_d != nullptr) &&
         (d_ff_exp % 64 == 0) && (d_model % 128 == 0) &&
@@ -11479,7 +11592,8 @@ void launch_flash_attention(const float * q, const uint16_t * k_cache, const uin
                             const int32_t * d_pos, KernelContext * kctx) {
     // 0. TRUE FUSED RDNA4 8-Warp NATIVE FP16-WMMA FlashAttention-2 Prefill (BQ=128, BKV=64, D=256, GQA-8/4/2/1!)
     const int64_t gqa = n_head / n_head_kv;
-    if (n_tokens >= 17 && d_pos == nullptr && head_dim == 256 && (gqa == 8 || gqa == 4 || gqa == 2 || gqa == 1)) {
+    if (kctx != nullptr && kctx->is_gfx12 &&
+        n_tokens >= 17 && d_pos == nullptr && head_dim == 256 && (gqa == 8 || gqa == 4 || gqa == 2 || gqa == 1)) {
         dispatch_fa2_wmma_d256<false>(q, k_cache, nullptr, v_cache, nullptr, out,
                                       n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, kctx);
         return;
@@ -11671,7 +11785,8 @@ void launch_flash_attention_q8(const float * q,
                                int64_t max_seq, float scale, hipStream_t stream,
                                const int32_t * d_pos, KernelContext * kctx) {
     const int64_t gqa = n_head / n_head_kv;
-    if (n_tokens >= 17 && d_pos == nullptr && head_dim == 256 && (gqa == 8 || gqa == 4 || gqa == 2 || gqa == 1)) {
+    if (kctx != nullptr && kctx->is_gfx12 &&
+        n_tokens >= 17 && d_pos == nullptr && head_dim == 256 && (gqa == 8 || gqa == 4 || gqa == 2 || gqa == 1)) {
         dispatch_fa2_wmma_d256<true>(q, k_q, k_s, v_q, v_s, out,
                                      n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, kctx);
         return;
@@ -11682,11 +11797,18 @@ void launch_flash_attention_q8(const float * q,
                                          n_tokens, pos_start, n_head, n_head_kv, max_seq, scale, stream, d_pos, kctx);
         return;
     }
-    // General fallback (e.g. non-GQA-8 small-T with Q8_0 KV -> fused WMMA FA2 handles T >= 1 when d_pos == nullptr!)
-    if (d_pos == nullptr && head_dim == 256 && (gqa == 8 || gqa == 4 || gqa == 2 || gqa == 1)) {
+    // RDNA4 small-T fallback with Q8_0 KV
+    if (kctx != nullptr && kctx->is_gfx12 &&
+        d_pos == nullptr && head_dim == 256 && (gqa == 8 || gqa == 4 || gqa == 2 || gqa == 1)) {
         dispatch_fa2_wmma_d256<true>(q, k_q, k_s, v_q, v_s, out,
                                      n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, kctx);
+        return;
     }
+    // Portable Wave32 fallback (RDNA2/RDNA3/Strix/Halo/Gorgon and arbitrary head_dim)
+    dim3 grid((uint32_t) n_head, (uint32_t) n_tokens);
+    dim3 blk(WAVE_SIZE, 8);
+    hipLaunchKernelGGL(k_flash_attention_q8_fallback, grid, blk, 0, stream,
+                       q, k_q, k_s, v_q, v_s, out, pos_start, d_pos, n_head, n_head_kv, head_dim, max_seq, scale);
 }
 
 void launch_ssm_conv1d_silu(const float * qkv_mixed, const float * conv_w,
@@ -11728,7 +11850,8 @@ bool launch_gdn_ba_gates_t1(KernelContext & kctx, const DeviceTensor & W_ba,
                             float * out_g, float * out_beta, int64_t n_v_heads,
                             bool reuse_q8, hipStream_t stream, int64_t n_tokens) {
     const int64_t K = W_ba.ne[0], M = W_ba.ne[1];
-    if (n_tokens < 1 || n_tokens > 16 || M != 2 * n_v_heads || (K % 32 != 0) || W_ba.tier != MemoryTier::VRAM ||
+    if (n_tokens < 1 || n_tokens > 16 || (n_tokens >= 2 && !kctx.is_gfx12) ||
+        M != 2 * n_v_heads || (K % 32 != 0) || W_ba.tier != MemoryTier::VRAM ||
         W_ba.layout != WeightLayout::AMD_TILE16_SWIZ || W_ba.has_hadamard ||
         (W_ba.type != TensorType::Q4_0_ROCMI4 && W_ba.type != TensorType::Q8_0) ||
         kctx.d_splitk_buf == nullptr || (size_t) n_tokens * 16 * (size_t) M > 16ull * 8192) {
@@ -11765,8 +11888,8 @@ void launch_gdn_step(const float * conv_out, const float * g_in, const float * b
                            const_cast<float *>(conv_out), n_tokens, n_k_heads, n_v_heads, head_dim, eps);
     }
 
-    // FAST PATH: 100% WMMA Tensor-Core Chunked WY GDN (C = 64, ZERO O(C^2*D) scalar loops!)
-    if (kctx != nullptr && ssm_state_hist == nullptr && head_dim == 128 && n_tokens >= 64 &&
+    // FAST PATH: 100% WMMA Tensor-Core Chunked WY GDN (C = 64, ZERO O(C^2*D) scalar loops! RDNA4 gfx12)
+    if (kctx != nullptr && kctx->is_gfx12 && ssm_state_hist == nullptr && head_dim == 128 && n_tokens >= 64 &&
         n_v_heads <= 64 && n_k_heads <= n_v_heads &&
         kctx->bf16_weight_elems >= 33ull * 1024 * 1024 &&
         kctx->bf16_act_elems    >= 33ull * 1024 * 1024 &&
@@ -11956,7 +12079,7 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
             }
 
             const uint32_t tiles_dn = (uint32_t) ((M_dn + 15) / 16);
-            if (n_tokens >= 2) {
+            if (n_tokens >= 2 && kctx.is_gfx12) {
                 // Sprint 4A-v2: 4-warp Zero-Sync-Loop INT8-WMMA Split-K w_down + 8-warp WMMA HC_up+Mix+Q8!
                 if (w_down.type == TensorType::Q8_0) hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_splitk_t16<true>),  dim3(tiles_dn, (uint32_t) SK), dim3(32, 4), 0, stream, (const uint8_t *) w_down.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.d_splitk_buf, M_dn, K_dn, n_tokens, SK);
                 else                                 hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_splitk_t16<false>), dim3(tiles_dn, (uint32_t) SK), dim3(32, 4), 0, stream, (const uint8_t *) w_down.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.d_splitk_buf, M_dn, K_dn, n_tokens, SK);
@@ -11965,6 +12088,10 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
                     else                               hipLaunchKernelGGL((k_wmma_i8_hc_reduce_up_mix_q8_t16<false>), dim3((uint32_t) (d_model / 32)), dim3(32, 8), 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, w_down.tensor_scale, w_up.tensor_scale);
                     return true;
                 }
+            } else if (n_tokens >= 2) {
+                const uint32_t gz_dn = (uint32_t) ((n_tokens + 3) / 4);
+                if (w_down.type == TensorType::Q8_0) hipLaunchKernelGGL((k_gemv_swiz_splitk_tn<true,  true>), dim3(tiles_dn, (uint32_t) SK, gz_dn), dim3(32, 4), 0, stream, (const uint8_t *) w_down.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.d_splitk_buf, M_dn, K_dn, n_tokens, SK);
+                else                                 hipLaunchKernelGGL((k_gemv_swiz_splitk_tn<false, true>), dim3(tiles_dn, (uint32_t) SK, gz_dn), dim3(32, 4), 0, stream, (const uint8_t *) w_down.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.d_splitk_buf, M_dn, K_dn, n_tokens, SK);
             } else {
                 if (w_down.type == TensorType::Q8_0) hipLaunchKernelGGL((k_gemv_swiz_splitk_t1_8w<true>),  dim3(tiles_dn, (uint32_t) SK), dim3(32, 8), 0, stream, (const uint8_t *) w_down.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.d_splitk_buf, M_dn, K_dn, SK);
                 else                                 hipLaunchKernelGGL((k_gemv_swiz_splitk_t1_8w<false>), dim3(tiles_dn, (uint32_t) SK), dim3(32, 8), 0, stream, (const uint8_t *) w_down.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.d_splitk_buf, M_dn, K_dn, SK);
@@ -12047,7 +12174,7 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
         if (wu_bf16 == kctx.bf16_weight_buf) {
             launch_dequant_to_bf16(w_up.ptr, kctx.bf16_weight_buf, w_up.type, w_up.layout, M_up, K_up, stream);
         }
-        if (hc == 4 && (d_model % 32 == 0) && (lr_dim % 64 == 0)) {
+        if (kctx.is_gfx12 && hc == 4 && (d_model % 32 == 0) && (lr_dim % 64 == 0)) {
             dim3 grid((uint32_t) (d_model / 32), (uint32_t) ((n_tokens + 63) / 64));
             dim3 blk(WAVE_SIZE, 4);
             hipLaunchKernelGGL(k_hc_up_pre_mix_wmma_bf16, grid, blk, 0, stream,
@@ -12142,7 +12269,8 @@ bool launch_linear_splitk_hc_combine(KernelContext & kctx, const DeviceTensor & 
     constexpr int SK = 4;
     const bool type_ok = (W.type == TensorType::Q4_0_ROCMI4 || W.type == TensorType::Q8_0 ||
                           (W.type == TensorType::Q6_K && n_tokens == 1 && (K % 256 == 0) && (K >= 1024)));
-    if (n_tokens < 1 || n_tokens > 16 || M != d_model || (K % 32 != 0) || (d_model % 32 != 0) ||
+    if (n_tokens < 1 || n_tokens > 16 || (n_tokens >= 2 && !kctx.is_gfx12) ||
+        M != d_model || (K % 32 != 0) || (d_model % 32 != 0) ||
         (size_t) n_tokens * (size_t) SK * (size_t) d_model > 16ull * 8192 ||
         W.tier != MemoryTier::VRAM || W.layout != WeightLayout::AMD_TILE16_SWIZ ||
         (W.has_hadamard && (K % 256 != 0)) || !type_ok ||

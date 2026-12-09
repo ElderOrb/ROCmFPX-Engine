@@ -1,6 +1,6 @@
 # ROCmFPX-Engine
 
-Standalone C++20 / HIP LLM inference engine written from scratch for AMD RDNA4 GPUs (`gfx1201`) and native **ROCmFPX / ROCmTrellis** GGUF quantization formats (`Q4_0_ROCMI4`, `Q4_T_ROCMFPX`, `Q3_T_ROCMFPX`, `Q2_T_ROCMFPX`, plus standard `Q6_K`, `Q8_0`, `BF16`, `F16`, `F32`).
+**MIT-Licensed** standalone C++20 / HIP LLM inference engine, native pre-swizzled `.safetensors` quantizer, and embedded Web Dashboard written from scratch for AMD GPUs (**RDNA2, RDNA3, Strix Point / Strix Halo / Gorgon RDNA3.5 + UMA, and RDNA4**) and native **ROCmFPX / ROCmTrellis** quantization formats (`Q4_0_ROCMI4`, `Q4_T_ROCMFPX`, `Q3_T_ROCMFPX`, `Q2_T_ROCMFPX`, plus standard `Q6_K`, `Q8_0`, `BF16`, `F16`, `F32`).
 
 Zero `llama.cpp`, `vLLM`, `Radiance`, or `TensorFold` runtime dependencies—just HIP, `rocBLAS`, `RCCL`, and standard C++20.
 
@@ -8,11 +8,23 @@ Zero `llama.cpp`, `vLLM`, `Radiance`, or `TensorFold` runtime dependencies—jus
 
 ## Key Features
 
-- **Native ROCmFPX & ROCmTrellis Kernels**: Load-time AMD Tile-16 weight preswizzling (`AMD_TILE16_SWIZ`), Wave32 `sudot4` (`v_dot4_i32_i8`) register-direct decode GEMVs, fused Hadamard-256 FWHT input rotation, and RDNA4 INT8/FP16 WMMA prefill kernels (`src/kernels.hip`).
+- **Multi-Arch AMD GPU & APU Support**:
+  - **RDNA4** (`gfx1200`, `gfx1201`): native INT8/BF16/FP16 WMMA kernels + Wave32 `sudot4` decode.
+  - **RDNA3.5 Strix Point / Strix Halo / Gorgon** (`gfx1150`, `gfx1151`, `gfx1152`, `gfx1153`): Wave32 `sudot4` decode, `rocBLAS` WMMA/FP16 prefill, and automatic **Unified-Memory (UMA)** APU detection (`hipDeviceAttributeIntegrated` / `--uma`).
+  - **RDNA3** (`gfx1100`, `gfx1101`, `gfx1102`): Wave32 `sudot4` decode + `rocBLAS` prefill.
+  - **RDNA2** (`gfx1030`, `gfx1031`, `gfx1032`): Wave32 hardware `sdot4` decode + `rocBLAS` prefill.
+  - Build for all 12 architectures at once with `-DROCMFPX_ALL_ARCHES=ON`!
+- **Dual Container Support (`.safetensors` + `.gguf`)**:
+  - **Native Pre-Swizzled ROCmFPX `.safetensors` (`rocmfpx_v1`)**: stores `AMD_TILE16_SWIZ` weights, Prism Hadamard-256 signs, scales, `ModelConfig`, and tokenizer in a single self-contained `.safetensors` file for **~1.8×–3.5× faster loading** with **100% bit-exact greedy parity** and **zero throughput loss** (direct `mmap -> VRAM` DMA on both single-GPU and dual-GPU TP!).
+  - **Standard Hugging Face `.safetensors`** (single file or sharded directory with `config.json` + `tokenizer.json`) AND **full `.gguf` v3 support** untouched.
+  - **Standalone `rocmfpx-quantize` CLI**: zero-loss `.gguf -> pre-swizzled .safetensors` repacking (~1.5 GB/s) AND direct BF16/F16/F32 -> `Q4_T_ROCMFPX` / `Q4_0_ROCMI4` / `Q3_T_ROCMFPX` / `Q2_T_ROCMFPX` / `Q8_0` quantization with optional **Prism Hadamard-256** (`--hadamard 256`) on ANY model architecture.
+- **Embedded Web Dashboard, HF Downloader & Drag-and-Drop Quantizer**:
+  - Open `http://127.0.0.1:8095/` whenever `--server` is running: live AMD GPU telemetry cards (VRAM, temp, power, GPU load, arch/UMA badge), interactive chat playground, local models browser, Hugging Face repo inspector & downloader with live progress bar, and drag-and-drop `.safetensors`/`.gguf` quantizer with streaming disk uploads and real-time SSE tensor-by-tensor progress!
+- **Native ROCmFPX & ROCmTrellis Kernels**: Load-time or on-disk AMD Tile-16 weight preswizzling (`AMD_TILE16_SWIZ`), Wave32 `sudot4`/`sdot4` register-direct decode GEMVs, fused Hadamard-256 FWHT input rotation, and RDNA4 INT8/FP16 WMMA prefill kernels (`src/kernels.hip`).
 - **Single-GPU & Dual-GPU Tensor Parallelism**: Multi-GPU TP over RCCL plus direct PCIe Gen5 P2P fused AllReduce + residual add + RMSNorm/Q8 inside full-model **2-GPU HIP Graphs** (zero CPU launch overhead during decode and speculative verification).
 - **Native Long Context (512K–1M Tokens)**:
   - FP16 and per-32-element `Q8_0` KV cache (`--kv-type q8_0`, auto-enabled at `ctx >= 262144`) with FP64-phase RoPE.
-  - Native RDNA4 FP16-WMMA FlashAttention-2 prefill (`head_dim=256`) and grouped Split-KV decode/verify kernels (`GQA-8 D=256` and `GQA-16 D=128`).
+  - Native RDNA4 FP16-WMMA FlashAttention-2 prefill (`head_dim=256`), portable `rocBLAS` BF16 online-softmax FA2, and grouped Split-KV decode/verify kernels (`GQA-8 D=256` and `GQA-16 D=128`).
   - Chunked WY Gated DeltaNet (GDN) recurrent attention for hybrid models (Qwen4).
 - **3-Tier Hybrid Memory Residency**: Resident VRAM + async-DMA Pinned Host RAM offload (`--ram-offload-mb`) + NVMe SSD pinned LRU row cache (`--ssd-cache-mb`) for giant Per-Layer Embedding (PLE) tables.
 - **7 Speculative Decoding Modes**: `mtp`, `mtp-greedy`, `dflash`, `dflash2`, `dspark` (tree), `ngram`, and `hybrid`, including lossless Leviathan rejection sampling for `T > 0` and zero-replay GDN/PLE state snapshots.
@@ -20,23 +32,44 @@ Zero `llama.cpp`, `vLLM`, `Radiance`, or `TensorFold` runtime dependencies—jus
 
 ---
 
+## Supported AMD Architectures
+
+| Architecture Family | Target GFX IDs | Decode GEMV ISA | Prefill / Attention | Memory Mode |
+|---|---|---|---|---|
+| **RDNA4** (RX 9000 / R9700) | `gfx1200`, `gfx1201` | Wave32 `sudot4` + INT8 WMMA | Native `gfx12` WMMA + `rocBLAS` | Discrete VRAM (+ PCIe P2P / RCCL) |
+| **RDNA3.5** (Strix Point / Strix Halo / Gorgon) | `gfx1150`, `gfx1151`, `gfx1152`, `gfx1153` | Wave32 `sudot4` | `rocBLAS` WMMA/FP16 + Wave32 Split-KV | Auto **UMA** APU (`90%` unified pool) |
+| **RDNA3** (RX 7000 / W7900) | `gfx1100`, `gfx1101`, `gfx1102` | Wave32 `sudot4` | `rocBLAS` WMMA/FP16 + Wave32 Split-KV | Discrete VRAM (+ RCCL) |
+| **RDNA2** (RX 6000 / W6800) | `gfx1030`, `gfx1031`, `gfx1032` | Wave32 `sdot4` | `rocBLAS` FP16/BF16 + Wave32 Split-KV | Discrete VRAM |
+
+---
+
 ## Prerequisites
 
-- **OS**: Linux with AMD ROCm installed under `/opt/rocm` (tested on ROCm 10 / `gfx1201`)
-- **Hardware**: 1× or 2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB VRAM each; override `-DCMAKE_HIP_ARCHITECTURES` for other AMD GPUs)
-- **Toolchain**: CMake ≥ 3.21, `hipcc`, `rocBLAS`, and optionally `RCCL` (for multi-GPU TP)
+- **OS**: Linux with AMD ROCm installed under `/opt/rocm`
+- **Hardware**: Any supported AMD RDNA2 / RDNA3 / Strix / Strix Halo / Gorgon / RDNA4 GPU or APU
+- **Toolchain**: CMake ≥ 3.21, ROCm Clang (`/opt/rocm/lib/llvm/bin/clang++`), `rocBLAS`, and optionally `RCCL` (for multi-GPU TP)
 
 ---
 
 ## Build
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_HIP_ARCHITECTURES=gfx1201
+# Single target (fast build, e.g. RDNA4 R9700 = gfx1201, Strix Halo = gfx1151, RDNA3 = gfx1100, RDNA2 = gfx1030)
+cmake -S . -B build -G Ninja \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201
+cmake --build build -j"$(nproc)"
+
+# OR build a universal multi-arch fat binary covering RDNA2 + RDNA3 + Strix/Halo/Gorgon + RDNA4:
+cmake -S . -B build -G Ninja \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
+  -DROCMFPX_ALL_ARCHES=ON
 cmake --build build -j"$(nproc)"
 ```
 
-This produces two binaries in `build/`:
-- `build/rocmfpx-engine` — main CLI, benchmark, perplexity, and OpenAI HTTP/SSE server binary
+This produces three binaries in `build/`:
+- `build/rocmfpx-engine` — main CLI, benchmark, perplexity, OpenAI HTTP/SSE server, and embedded Web Dashboard
+- `build/rocmfpx-quantize` — standalone multithreaded `.safetensors` / `.gguf` quantizer & pre-swizzler
 - `build/test-rocmfpx-engine` — 7-test GPU self-test suite (preswizzle/GEMV/WMMA parity, Hadamard-256 involution, all 7 speculative modes, 2-GPU RCCL AllReduce, chunked WY GDN parity, FP16-WMMA FA2, and `Q8_0` KV Split-KV)
 
 Verify your build before running models:
@@ -106,24 +139,54 @@ For large BF16 checkpoints that exceed one GPU's VRAM, enable Tier-1 pinned Host
   --ppl /path/to/wiki.test.raw --chunks 32
 ```
 
-### 4. OpenAI-Compatible HTTP/SSE Server (`--server`)
+### 4. Native Pre-Swizzled `.safetensors` Quantizer (`rocmfpx-quantize`)
 
-Start the server directly:
+Convert an existing ROCmFPX `.gguf` to pre-swizzled `rocmfpx_v1` `.safetensors` (zero loss, ~1.5 GB/s, cuts model load time nearly in half with 100% bit-exact parity):
 
 ```bash
+./build/rocmfpx-quantize \
+  -i /path/to/MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX.gguf \
+  -o /path/to/MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX.safetensors \
+  -t copy
+```
+
+Or quantize directly from BF16 / F16 / F32 Hugging Face `.safetensors` (single file or sharded directory) or `.gguf` with optional **Prism Hadamard-256** rotation:
+
+```bash
+./build/rocmfpx-quantize \
+  -i /path/to/model_bf16_dir_or_file \
+  -o /path/to/model-Q4_0_ROCMI4-had256.safetensors \
+  -t Q4_0_ROCMI4 --hadamard 256
+```
+
+Supported `-t` targets: `copy` (pre-swizzle repack), `Q4_T_ROCMFPX`, `Q4_0_ROCMI4`, `Q3_T_ROCMFPX`, `Q2_T_ROCMFPX`, `Q8_0`.
+
+### 5. OpenAI-Compatible HTTP/SSE Server & Embedded Web Dashboard (`--server`)
+
+Start the server (now serving BOTH the OpenAI `/v1` API and the embedded **Web Dashboard** at `http://127.0.0.1:8095/`):
+
+```bash
+# MiniCPM5-15B-A2.5B pre-swizzled .safetensors on 2x R9700 TP, 512K native context
+./build/rocmfpx-engine \
+  -m /path/to/MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX.safetensors \
+  --devices 0,1 --ctx 524288 --batch 2048 --spec none \
+  --server --host 127.0.0.1 --port 8095 \
+  --alias minicpm5-15b-a2.5b-rocmfpx \
+  --model-dir /path/to/models
+
 # Qwen4-35B-A3B on 2x R9700 TP, 1M native context, Q8_0 KV, MTP K=5
 ./build/rocmfpx-engine \
   -m /path/to/Qwen4-35B-A3B-Q4_0_ROCMI4.gguf \
   --devices 0,1 --ctx native --kv-type q8_0 --batch 4096 \
   --spec mtp-greedy --draft-len 5 \
   --server --host 127.0.0.1 --port 8095 --alias qwen4-35b-a3b-rocmfpx
-
-# MiniCPM5-15B-A2.5B on 2x R9700 TP, 512K native FP16 KV context
-./build/rocmfpx-engine \
-  -m /path/to/MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX.gguf \
-  --devices 0,1 --ctx 524288 --batch 2048 --spec none \
-  --server --host 127.0.0.1 --port 8095 --alias minicpm5-15b-a2.5b-rocmfpx
 ```
+
+Open **`http://127.0.0.1:8095/`** in any browser for:
+- **Dashboard & Chat**: Live AMD GPU telemetry (VRAM, temp, power, GPU utilization, arch/UMA badge) + streaming chat playground.
+- **Local Models**: Scans `--model-dir` for `.safetensors` and `.gguf` files with one-click send-to-quantizer.
+- **Hugging Face Downloader**: Paste any `org/repo` ID, inspect `.safetensors`/`.gguf` files, and download with a live progress bar.
+- **Drag & Drop Quantizer**: Drop a `.safetensors` or `.gguf` file directly into the browser (direct-to-disk streaming upload), pick a ROCmFPX format, and track real-time tensor-by-tensor quantization progress over SSE.
 
 Or use the included launcher scripts:
 
@@ -170,10 +233,11 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | `--ssd-cache-mb <N>` | Tier-2 NVMe SSD LRU cache size for PLE tables (MiB, default `2048`) |
 | `--cold-ssd` | Drop SSD LRU cache & OS page cache before each rep |
 | `--no-preswizzle` | Disable load-time AMD Tile-16 preswizzling |
+| `--uma` | Force Unified-Memory APU mode (auto-detected on Strix/Halo/Gorgon) |
 | `--bench <pp> <tg>` | Pure prefill (`pp`) + decode (`tg`) benchmark |
 | `--reps <N>` | Repeat benchmark/generation `N` times and report median/mean/stdev |
 | `--ppl <file>` | Evaluate FP32 WikiText-2 / text perplexity (`--chunks N`, default `32`) |
-| `--server` | Start OpenAI-compatible HTTP/SSE server (`--host`, `--port`, `--alias`, `--api-key`) |
+| `--server` | Start OpenAI HTTP/SSE server + Web UI (`--host`, `--port`, `--alias`, `--api-key`, `--model-dir`, `--quantizer`) |
 
 ---
 
@@ -230,30 +294,44 @@ All results below were measured on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 
 *\*Measured prior to the GQA-16 `D=128` Split-KV kernel; post-kernel 1× `Q4_T_ROCMFPX` holds `141.6 tok/s` at `PP512` and `115.8 tok/s` at `PP8192`.*
 
 - **Live `--server` Verification (`Q4_T_ROCMFPX`, 512K context, 2× TP, `11.5 GiB`/GPU)**: Verified prose + `<think>` separation (`163.3 tok/s`), SSE XML tool calling with nested array schema (`todo_write`, `166.7 tok/s`), and multi-turn `<tool_response>` prefix cache hits (`272/413` cached tokens, `40.9 ms` TTFT, `167.2 tok/s`).
+- **Pre-Swizzled `.safetensors` (`rocmfpx_v1`) vs `.gguf` A/B (`MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX`, PP512 / TG128)**:
+  - **1× R9700**: Load **`2.67 s`** vs `4.93 s` (**1.84× faster** total startup), Prefill `3,892` vs `3,890 tok/s`, Decode `140.4–141.5 tok/s`, **100% bit-identical greedy tokens**.
+  - **2× R9700 TP**: Load **`6.30 s`** vs `11.44 s` (**1.82× faster**, **5.14 s saved**), Prefill `5,921` vs `5,916 tok/s`, Decode `167.3` vs `167.0 tok/s`, **100% bit-identical greedy tokens**.
+  - **Direct BF16 → `Q4_0_ROCMI4 + Hadamard-256` `.safetensors`**: Quantized 28 GiB BF16 → 7.72 GiB pre-swizzled `.safetensors` in **17.2 s (`459 MB/s`)** with `rocmfpx-quantize`.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE) (`Copyright (c) 2025-2026 Carlo Pasquale (Charlie12345)`).
 
 ---
 
 ## Repository Layout
 
 ```text
-CMakeLists.txt               # CMake C++20 + HIP build (gfx1201 default, optional RCCL)
+LICENSE                      # MIT License
+CMakeLists.txt               # CMake C++20 + HIP build (ROCMFPX_ALL_ARCHES for RDNA2..RDNA4, optional RCCL)
 include/rocmfpx/
   types.hpp                  # GGUF/ROCmFPX/ROCmTrellis type traits & host helpers
-  gguf.hpp                   # Model-agnostic GGUF parser & BPE tokenizer
-  memory.hpp                 # 3-tier VRAM / Pinned Host RAM / NVMe SSD LRU manager
+  json.hpp                   # Zero-dependency RFC-8259 JSON parser & serializer
+  gguf.hpp                   # Unified GGUF v3 + Native ROCmFPX .safetensors + HF .safetensors loader
+  memory.hpp                 # 3-tier VRAM / Pinned Host RAM / NVMe SSD LRU + UMA APU manager
   comm.hpp                   # RCCL + PCIe-P2P multi-GPU communicator
-  kernels.hpp                # HIP kernel workspace & launcher declarations
+  kernels.hpp                # Multi-arch HIP kernel workspace & launcher declarations
   speculative.hpp            # 7-mode speculative decoding coordinator
   engine.hpp                 # Core inference engine & rank state
-  server.hpp                 # OpenAI-compatible HTTP/SSE server interface
+  server.hpp                 # OpenAI HTTP/SSE server & Web UI options
+  webui.hpp                  # Embedded single-page Web Dashboard + HF Downloader + Quantizer UI
 src/
-  gguf.cpp                   # GGUF v3 mmap/pread reader + tokenizer
-  memory.cpp                 # Load-time Tile-16 preswizzler + TP sharding + SSD cache
+  gguf.cpp                   # GGUF v3 + rocmfpx_v1 .safetensors + HF safetensors/tokenizer loader
+  memory.cpp                 # Zero-preswizzle direct DMA loader + Tile-16 preswizzler + TP sharding
   comm.cpp                   # RCCL AllReduce / AllGather / ReduceScatter + P2P setup
-  kernels.hip                # Native RDNA4 HIP kernels (ROCmFPX, Trellis, WMMA, FA2, GDN, MoE, P2P)
+  kernels.hip                # Multi-arch AMD HIP kernels (RDNA2 sdot4, RDNA3/3.5 sudot4, RDNA4 WMMA)
   speculative.cpp            # Exact lossless speculative verification (greedy & T > 0)
   engine.cpp                 # Forward execution, 2-GPU HIP Graph capture, MTP, PPL, benchmarks
-  server.cpp                 # Zero-dependency POSIX HTTP/1.1 + SSE server & XML tool parsers
+  server.cpp                 # POSIX HTTP/1.1 + SSE server, GPU telemetry, HF downloader, upload & quantizer jobs
+  quantize.cpp               # Standalone rocmfpx-quantize CLI (GGUF/BF16 -> pre-swizzled .safetensors)
   cli.cpp                    # CLI entrypoint
   tests.cpp                  # 7-test GPU verification suite
 scripts/

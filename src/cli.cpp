@@ -1,6 +1,8 @@
 #include "rocmfpx/engine.hpp"
 #include "rocmfpx/server.hpp"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -108,6 +110,7 @@ void print_usage() {
         "  --devices <0|1|0,1>   AMD GPU indices (0, 1, or 0,1 for dual-GPU RCCL TP)\n"
         "  --parallel <tp|pp>    Multi-GPU mode: tp (RCCL Tensor Parallel, default) or pp\n"
         "  --no-preswizzle       Disable load-time AMD Tile-16 weight preswizzling\n"
+        "  --uma                 Enable Unified-Memory APU mode (auto-detected on Strix/Halo/Gorgon)\n"
         "  --ram-offload-mb <N>  Pinned host RAM offload budget in MiB (hybrid tier-1)\n"
         "  --ssd-cache-mb <N>    Pinned LRU SSD cache size in MiB for PLE/lazy tables (default 2048)\n"
         "  --cold-ssd            Clear SSD LRU cache + OS page cache before each run (cold NVMe test)\n"
@@ -129,6 +132,8 @@ void print_usage() {
         "  --port <N>            Server listen port (default 8095)\n"
         "  --alias <name>        Model ID advertised at /v1/models (default qwen4-35b-a3b-rocmfpx)\n"
         "  --api-key <key>       Optional Bearer token required by server\n"
+        "  --model-dir <path>    Local models folder for Web UI browser, HF downloads & uploads\n"
+        "  --quantizer <path>    Path to rocmfpx-quantize binary (auto-detected next to engine)\n"
     );
 }
 
@@ -166,6 +171,7 @@ int main(int argc, char ** argv) {
                                                   : rocmfpx::ParallelMode::TENSOR_PARALLEL;
         }
         else if (a == "--no-preswizzle")              opts.mem.preswizzle_amd = false;
+        else if (a == "--uma")                        opts.mem.force_uma = true;
         else if (a == "--verbose" || a == "-v")       opts.verbose = true;
         else if (a == "--cold-ssd")                   cold_ssd = true;
         else if (a == "--vram-budget-mb" && need(1))  opts.mem.vram_budget_mb = (size_t) std::atoll(argv[++i]);
@@ -210,6 +216,8 @@ int main(int argc, char ** argv) {
         else if (a == "--port" && need(1))            srv_opts.port = std::atoi(argv[++i]);
         else if (a == "--alias" && need(1))           srv_opts.model_alias = argv[++i];
         else if (a == "--api-key" && need(1))         srv_opts.api_key = argv[++i];
+        else if (a == "--model-dir" && need(1))       srv_opts.model_dir = argv[++i];
+        else if (a == "--quantizer" && need(1))       srv_opts.quantizer_bin = argv[++i];
         else if (a == "--reps" && need(1))            reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--ppl" && need(1))             ppl_file = argv[++i];
         else if (a == "--chunks" && need(1))          ppl_chunks = std::max(1, std::atoi(argv[++i]));
@@ -239,6 +247,20 @@ int main(int argc, char ** argv) {
     if (run_server) {
         if (!ctx_explicit && opts.max_seq_len < 65536) opts.max_seq_len = 65536;
         if (!batch_explicit && opts.max_batch_tokens < 4096) opts.max_batch_tokens = 4096;
+        if (srv_opts.model_dir.empty()) {
+            auto sl = opts.model_path.find_last_of('/');
+            srv_opts.model_dir = (sl != std::string::npos) ? opts.model_path.substr(0, sl) : ".";
+        }
+        if (srv_opts.quantizer_bin.empty()) {
+            char exe_buf[4096] = {};
+            ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+            if (n > 0) {
+                std::string exe_p(exe_buf, (size_t) n);
+                auto sl = exe_p.find_last_of('/');
+                if (sl != std::string::npos) srv_opts.quantizer_bin = exe_p.substr(0, sl) + "/rocmfpx-quantize";
+            }
+            if (srv_opts.quantizer_bin.empty()) srv_opts.quantizer_bin = "rocmfpx-quantize";
+        }
     }
     if (opts.mem.device_ids.size() == 1) {
         opts.mem.parallel_mode = rocmfpx::ParallelMode::SINGLE_GPU;
@@ -257,8 +279,11 @@ int main(int argc, char ** argv) {
     std::printf("ROCmFPX Engine Loaded: arch=%s name='%s' layers=%u embd=%u heads=%u/%u experts=%u/%u hadamard=%u\n",
                 cfg.architecture.c_str(), cfg.name.c_str(), cfg.n_layer, cfg.n_embd,
                 cfg.n_head, cfg.n_head_kv, cfg.n_expert, cfg.n_expert_used, cfg.hadamard_block_size);
-    std::printf("GPUs=%zu (RCCL=%s, P2P=%s, Preswizzled=%zu tensors, MTP=%s, KV=%s, ctx=%d/%u) | Tier1 HostRAM=%.1f MiB | Tier2 SSD=%.1f MiB\n",
+    std::printf("GPUs=%zu (%s%s%s, RCCL=%s, P2P=%s, Preswizzled=%zu tensors, MTP=%s, KV=%s, ctx=%d/%u) | Tier1 HostRAM=%.1f MiB | Tier2 SSD=%.1f MiB\n",
                 opts.mem.device_ids.size(),
+                ms.gpu_arch[0].empty() ? "unknown" : ms.gpu_arch[0].c_str(),
+                ms.gpu_is_uma[0] ? " UMA" : "",
+                ms.gpu_name[0].empty() ? "" : (" " + ms.gpu_name[0]).c_str(),
                 engine.comm().is_distributed() ? "ON" : "OFF",
                 engine.comm().p2p_enabled() ? "ON" : "OFF",
                 ms.preswizzled_tensors,

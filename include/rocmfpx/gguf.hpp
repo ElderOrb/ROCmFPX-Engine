@@ -16,8 +16,10 @@ struct GgufTensorInfo {
     int64_t     ne[4]  = { 1, 1, 1, 1 };
     TensorType  type   = TensorType::UNKNOWN;
     uint64_t    rel_offset = 0; // offset from data_offset
-    uint64_t    abs_offset = 0; // absolute byte offset in file
+    uint64_t    abs_offset = 0; // absolute byte offset in shard file
     size_t      nbytes     = 0;
+    int         shard_idx  = 0;     // shard file index (0 for GGUF & single-file safetensors)
+    bool        is_preswizzled = false; // true when stored on disk in AMD_TILE16_SWIZ layout
 };
 
 // Model-agnostic architecture hyperparameters auto-detected from any GGUF file.
@@ -92,6 +94,7 @@ struct ModelConfig {
 class SimpleTokenizer {
 public:
     std::vector<std::string> id_to_token;
+    std::vector<std::string> raw_merges;
     std::vector<uint8_t>     token_is_special; // GGUF token_type == 3 (CONTROL) or 4 (USER_DEFINED)
     std::unordered_map<std::string, int32_t> token_to_id;
     std::unordered_map<std::string, int32_t> merge_ranks;
@@ -123,6 +126,7 @@ public:
     const ModelConfig &     config() const { return cfg_; }
     const SimpleTokenizer & tokenizer() const { return tok_; }
     const std::string &     path() const { return path_; }
+    const std::string &     container_format() const { return container_format_; }
     int                     fd() const { return fd_; }
     uint64_t                data_offset() const { return data_offset_; }
     size_t                  file_size() const { return file_size_; }
@@ -132,19 +136,42 @@ public:
 
     // Returns pointer into mmap if mapped, or reads into caller buffer via pread.
     const void * mapped_ptr(const GgufTensorInfo & ti) const;
-    bool         read_slice(uint64_t abs_off, void * dst, size_t nbytes) const;
+    bool         read_slice(uint64_t abs_off, void * dst, size_t nbytes, int shard_idx = 0) const;
+    bool         read_tensor_slice(const GgufTensorInfo & ti, uint64_t rel_off, void * dst, size_t nbytes) const;
 
 private:
+    struct ShardFile {
+        std::string path;
+        int         fd        = -1;
+        void *      mmap_base = nullptr;
+        size_t      map_len   = 0;
+        size_t      file_size = 0;
+    };
+
+    bool open_gguf(const std::string & path, bool use_mmap);
+    bool open_safetensors(const std::string & path, bool use_mmap);
+
     std::string path_;
+    std::string container_format_ = "gguf";
     int         fd_          = -1;
     void *      mmap_base_   = nullptr;
     size_t      file_size_   = 0;
     uint64_t    data_offset_ = 0;
+    std::vector<ShardFile> shards_;
 
     ModelConfig     cfg_;
     SimpleTokenizer tok_;
     std::vector<GgufTensorInfo>             tensors_;
     std::unordered_map<std::string, size_t> tensor_index_;
 };
+
+// Helper: map Hugging Face weight tensor name -> ROCmFPX canonical tensor name (returns "" if unrecognized).
+std::string map_hf_tensor_name(const std::string & hf_name);
+// Helper: serialize/deserialize ModelConfig to/from compact JSON for rocmfpx_v1 safetensors metadata.
+std::string serialize_model_config_json(const ModelConfig & cfg, bool tok_byte_level);
+bool        deserialize_model_config_json(const std::string & json_str, ModelConfig & cfg, bool & tok_byte_level);
+// Helper: pack/unpack string arrays (vocab tokens/merges) into raw U8 binary blob.
+std::vector<uint8_t>     pack_string_list_blob(const std::vector<std::string> & list);
+std::vector<std::string> unpack_string_list_blob(const uint8_t * data, size_t nbytes);
 
 } // namespace rocmfpx

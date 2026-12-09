@@ -8,9 +8,19 @@ set(CMAKE_HIP_STANDARD_REQUIRED ON)
 set(CMAKE_BUILD_RPATH "/opt/rocm/lib")
 set(CMAKE_INSTALL_RPATH "/opt/rocm/lib")
 
+option(ROCMFPX_ALL_ARCHES
+    "Build multi-arch HIP fat binary covering RDNA2, RDNA3, Strix/Halo/Gorgon (RDNA3.5), and RDNA4"
+    OFF)
+
 if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
-    set(CMAKE_HIP_ARCHITECTURES "gfx1201")
+    if(ROCMFPX_ALL_ARCHES)
+        # RDNA2 (gfx1030-1032), RDNA3 (gfx1100-1102), Strix Point/Halo/Gorgon RDNA3.5 (gfx1150-1153), RDNA4 (gfx1200-1201)
+        set(CMAKE_HIP_ARCHITECTURES "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201")
+    else()
+        set(CMAKE_HIP_ARCHITECTURES "gfx1201")
+    endif()
 endif()
+message(STATUS "ROCmFPX Engine: Target HIP architectures = ${CMAKE_HIP_ARCHITECTURES}")
 
 list(APPEND CMAKE_PREFIX_PATH "/opt/rocm" "/opt/rocm/lib/cmake")
 
@@ -68,6 +78,9 @@ endif()
 
 add_executable(rocmfpx-engine src/cli.cpp)
 target_link_libraries(rocmfpx-engine PRIVATE rocmfpx_core)
+
+add_executable(rocmfpx-quantize src/quantize.cpp)
+target_link_libraries(rocmfpx-quantize PRIVATE rocmfpx_core)
 
 add_executable(test-rocmfpx-engine src/tests.cpp)
 target_link_libraries(test-rocmfpx-engine PRIVATE rocmfpx_core)
