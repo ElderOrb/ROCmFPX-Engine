@@ -697,6 +697,9 @@ static bool load_hf_config_json(const std::string & dir, ModelConfig & cfg) {
     cfg.head_dim_v     = cfg.head_dim_k;
     cfg.rope_dim       = cfg.head_dim_k;
     cfg.rope_freq_base = (float) j.num_or("rope_theta", 10000.0);
+    if (const Json * rp = j.get("rope_parameters"); rp && rp->is_obj()) {
+        if (rp->get("rope_theta")) cfg.rope_freq_base = (float) rp->num_or("rope_theta", cfg.rope_freq_base);
+    }
     cfg.rms_eps        = (float) j.num_or("rms_norm_eps", 1e-6);
     cfg.n_expert       = (uint32_t) j.int_or("num_experts", j.int_or("num_local_experts", j.int_or("n_routed_experts", 0)));
     cfg.n_expert_used  = (uint32_t) j.int_or("num_experts_per_tok", 0);
@@ -710,6 +713,29 @@ static bool load_hf_config_json(const std::string & dir, ModelConfig & cfg) {
     if (const Json * eos = j.get("eos_token_id")) {
         if (eos->is_num()) cfg.eos_token_id = (int32_t) eos->ival;
         else if (eos->is_arr() && !eos->arr.empty() && eos->arr[0].is_num()) cfg.eos_token_id = (int32_t) eos->arr[0].ival;
+    }
+    if (const Json * archs = j.get("architectures"); archs && archs->is_arr()) {
+        for (const auto & a : archs->arr) {
+            if (a.is_str() && (a.sval == "DFlash2DraftModel" || a.sval == "DFlashDraftModel")) {
+                cfg.dflash2.enabled = true;
+            }
+        }
+    }
+    if (const Json * df = j.get("dflash_config"); df && df->is_obj()) {
+        cfg.dflash2.enabled          = true;
+        cfg.dflash2.block_size       = (int32_t) df->int_or("block_size", 8);
+        cfg.dflash2.mask_token_id    = (int32_t) df->int_or("mask_token_id", -1);
+        cfg.dflash2.conv_kernel_size = (int32_t) df->int_or("conv_kernel_size", 2);
+        cfg.dflash2.conv_group_size  = (int32_t) df->int_or("conv_group_size", 16);
+        cfg.dflash2.selector_rank    = (int32_t) df->int_or("selector_rank", 256);
+        cfg.dflash2.selector_top_k   = (int32_t) df->int_or("selector_top_k", 16);
+        cfg.dflash2.sliding_window   = (int32_t) j.int_or("sliding_window", 2048);
+        cfg.dflash2.target_layer_ids.clear();
+        if (const Json * tl = df->get("target_layer_ids"); tl && tl->is_arr()) {
+            for (const auto & el : tl->arr) {
+                if (el.is_num()) cfg.dflash2.target_layer_ids.push_back((int32_t) el.ival);
+            }
+        }
     }
     cfg.is_recurrent.assign(cfg.n_layer_all, 0);
     return true;

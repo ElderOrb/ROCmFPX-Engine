@@ -54,12 +54,16 @@ struct LayerWeights {
     DeviceTensor q_norm;
     DeviceTensor k_norm;
 
-    // Hyper-Connection weights (Qwen4 / DeepSeek-V4, hc_count > 1)
+    // Hyper-Connection weights (Qwen4 / Qwen3.8 / DeepSeek-V4, hc_count > 1)
     DeviceTensor hc_attn_norm;
     DeviceTensor hc_attn_down_inject;
+    DeviceTensor hc_attn_down;
+    DeviceTensor hc_attn_inject;
     DeviceTensor hc_attn_up;
     DeviceTensor hc_ffn_norm;
     DeviceTensor hc_ffn_down_inject;
+    DeviceTensor hc_ffn_down;
+    DeviceTensor hc_ffn_inject;
     DeviceTensor hc_ffn_up;
 
     // Gated DeltaNet (GDN) recurrent attention weights (Qwen3.5 / Qwen3.8 / Qwen4)
@@ -212,7 +216,7 @@ struct RankState {
     };
     PrefixCkptSlot          prefix_ckpts[2];
 
-    // Built-in or external blk.40 MTP Neural Draft Head (Rank 0)
+    // Built-in or external blk.40 / blk.48 MTP Neural Draft Head (Rank 0)
     bool          has_mtp          = false;
     DeviceTensor  mtp_enorm;
     DeviceTensor  mtp_hnorm;
@@ -220,7 +224,7 @@ struct RankState {
     DeviceTensor  mtp_hc_head_norm;
     DeviceTensor  mtp_hc_head_down;
     DeviceTensor  mtp_hc_head_up;
-    DeviceTensor  mtp_lm_head;     // Fast Q4_0_ROCMI4 swizzled draft LM head (~0.45ms!)
+    DeviceTensor  mtp_lm_head;     // Fast Q4_0_ROCMI4 swizzled draft LM head (~0.45ms!, shared by MTP & DFlash2)
     LayerWeights  mtp_layer;
     uint16_t *    mtp_kv_k         = nullptr;
     uint16_t *    mtp_kv_v         = nullptr;
@@ -238,6 +242,70 @@ struct RankState {
     int32_t *     d_mtp_top2_id    = nullptr; // [2]
     float *       d_mtp_top2_val   = nullptr; // [2]
     int           mtp_kv_pos       = 0;
+
+    // External DFlash2 Block-Diffusion Neural Drafter + Low-Rank Candidate Selector (Rank 0)
+    struct DFlash2Layer {
+        float *      d_in_norm        = nullptr;
+        float *      d_post_norm      = nullptr;
+        float *      d_q_norm         = nullptr;
+        float *      d_k_norm         = nullptr;
+        float *      d_attn_conv_base = nullptr; // [2, k_size, D] F32
+        float *      d_mlp_conv_base  = nullptr; // [2, k_size, D] F32
+        DeviceTensor attn_conv_proj;             // [2*k_size*n_groups, D] BF16
+        DeviceTensor mlp_conv_proj;              // [2*k_size*n_groups, D] BF16
+        DeviceTensor w_q;
+        DeviceTensor w_k;
+        DeviceTensor w_v;
+        DeviceTensor w_o;
+        DeviceTensor w_gate;
+        DeviceTensor w_up;
+        DeviceTensor w_down;
+    };
+    struct DFlash2State {
+        ModelConfig::DFlash2Config cfg;
+        int           n_layers         = 0;
+        int           d_model          = 0;
+        int           d_ff             = 0;
+        int           n_head           = 0;
+        int           n_head_kv        = 0;
+        int           head_dim         = 0;
+        float         rope_freq_base   = 10000.0f;
+        float         rms_eps          = 1e-6f;
+        int           ctx_len          = 0;
+        std::vector<int> layer_to_slot; // [target n_layer] -> -1 or slot 0..n_slots-1
+        DeviceTensor  fc;               // [D, n_slots * D] BF16
+        float *       d_hidden_norm    = nullptr;
+        float *       d_final_norm     = nullptr;
+        DeviceTensor  sel_hidden_proj;  // [rank, D] BF16
+        const uint16_t * h_pred_cb     = nullptr; // Host mmap'd BF16 [vocab, rank]
+        const uint16_t * h_succ_cb     = nullptr; // Host mmap'd BF16 [vocab, rank]
+        std::vector<uint16_t> h_pred_cb_owned;
+        std::vector<uint16_t> h_succ_cb_owned;
+        std::vector<DFlash2Layer> layers;
+        std::vector<uint16_t *>   kv_k; // [n_layers] each [n_head_kv, max_seq, head_dim] FP16
+        std::vector<uint16_t *>   kv_v;
+        float *       d_feats          = nullptr; // [Tmax, n_slots * D] captured target layer means
+        float *       d_ctx_h          = nullptr; // [256, D]
+        float *       d_ctx_k          = nullptr; // [256, n_head_kv * head_dim]
+        float *       d_ctx_v          = nullptr; // [256, n_head_kv * head_dim]
+        int32_t *     d_blk_ids        = nullptr; // [16]
+        float *       d_h              = nullptr; // [16, D]
+        float *       d_hn             = nullptr; // [16, D]
+        float *       d_dyn            = nullptr; // [16, 2 * k_size * n_groups]
+        float *       d_conv_out       = nullptr; // [16, D]
+        float *       d_sub_out        = nullptr; // [16, D]
+        float *       d_q              = nullptr; // [16, n_head * head_dim]
+        float *       d_k              = nullptr; // [16, n_head_kv * head_dim]
+        float *       d_v              = nullptr; // [16, n_head_kv * head_dim]
+        float *       d_attn_out       = nullptr; // [16, n_head * head_dim]
+        float *       d_mlp_a          = nullptr; // [16, d_ff]
+        float *       d_mlp_b          = nullptr; // [16, d_ff]
+        float *       d_hproj          = nullptr; // [16, rank]
+        int32_t *     d_topk_ids       = nullptr; // [16, 32]
+        float *       d_topk_vals      = nullptr; // [16, 32]
+    };
+    bool         has_dflash2 = false;
+    DFlash2State dflash2;
 
     // Local dimensions for Tensor Parallelism
     int     n_head_local         = 0;
@@ -328,8 +396,10 @@ public:
     void snapshot_recurrent_state();
     void restore_recurrent_state(int step_idx = -1);
 
-    // Built-in / external blk.40 MTP neural draft forward helpers
+    // Built-in / external blk.40 / blk.48 MTP & DFlash2 neural draft helpers
     bool has_mtp() const { return !ranks_.empty() && ranks_[0].has_mtp; }
+    bool has_dflash2() const { return !ranks_.empty() && ranks_[0].has_dflash2; }
+    bool dflash2_inject_context(int pos_start, int n_new);
     bool mtp_forward_batch(const int32_t * token_ids, const float * d_h_seq, int n_tokens, int pos,
                            bool compute_logits, int32_t * out_top2_id = nullptr, float * out_top2_val = nullptr,
                            float * d_h_out = nullptr);
@@ -380,8 +450,9 @@ private:
     std::vector<int32_t>   ple_tok_history_;
     std::vector<int32_t>   cached_tokens_;
     std::vector<int32_t>   ckpt_tokens_[2];
-    int                    ckpt_mtp_kv_pos_[2] = { 0, 0 };
-    int                    cur_pos_            = 0;
+    int                    ckpt_mtp_kv_pos_[2]     = { 0, 0 };
+    int                    ckpt_dflash2_ctx_len_[2] = { 0, 0 };
+    int                    cur_pos_                = 0;
     uint32_t               p2p_epoch_      = 0;
     double                 load_time_ms_   = 0.0;
 

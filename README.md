@@ -1,6 +1,6 @@
 # ROCmFPX-Engine
 
-**MIT-Licensed** standalone C++20 / HIP LLM inference engine, native pre-swizzled `.safetensors` quantizer, and embedded Web Dashboard written from scratch for AMD GPUs (**RDNA2, RDNA3, Strix Point / Strix Halo / Gorgon RDNA3.5 + UMA, and RDNA4**) and native **ROCmFPX / ROCmTrellis** quantization formats (`Q4_0_ROCMI4`, `Q4_T_ROCMFPX`, `Q3_T_ROCMFPX`, `Q2_T_ROCMFPX`, plus standard `Q6_K`, `Q8_0`, `BF16`, `F16`, `F32`).
+**MIT-Licensed** standalone C++20 / HIP LLM inference engine, native pre-swizzled `.safetensors` quantizer, and embedded Web Dashboard written from scratch for AMD GPUs (**RDNA2, RDNA3, Strix Point / Strix Halo / Gorgon RDNA3.5 + UMA, and RDNA4**) and native **ROCmFPX / ROCmTrellis** quantization formats (`Q4_0_ROCMI4`, `Q2_0_ROCME8`, `Q2_0_ROCMFPX`, `Q6_0_ROCMFPX`, `Q4_T_ROCMFPX`, `Q3_T_ROCMFPX`, `Q2_T_ROCMFPX`, plus standard `Q6_K`, `Q8_0`, `BF16`, `F16`, `F32`).
 
 Zero `llama.cpp`, `vLLM`, `Radiance`, or `TensorFold` runtime dependencies—just HIP, `rocBLAS`, `RCCL`, and standard C++20.
 
@@ -27,7 +27,7 @@ Zero `llama.cpp`, `vLLM`, `Radiance`, or `TensorFold` runtime dependencies—jus
   - Native RDNA4 FP16-WMMA FlashAttention-2 prefill (`head_dim=256`), portable `rocBLAS` BF16 online-softmax FA2, and grouped Split-KV decode/verify kernels (`GQA-8 D=256` and `GQA-16 D=128`).
   - Chunked WY Gated DeltaNet (GDN) recurrent attention for hybrid models (Qwen4).
 - **3-Tier Hybrid Memory Residency**: Resident VRAM + async-DMA Pinned Host RAM offload (`--ram-offload-mb`) + NVMe SSD pinned LRU row cache (`--ssd-cache-mb`) for giant Per-Layer Embedding (PLE) tables.
-- **7 Speculative Decoding Modes**: `mtp`, `mtp-greedy`, `dflash`, `dflash2`, `dspark` (tree), `ngram`, and `hybrid`, including lossless Leviathan rejection sampling for `T > 0` and zero-replay GDN/PLE state snapshots.
+- **7 Speculative Decoding Modes + Real DFlash2 Block-Diffusion Drafter**: `mtp`, `mtp-greedy`, `dflash`, `dflash2` (native 5-layer block-diffusion drafter with grouped dynamic causal convolutions, non-causal sliding-window attention, GPU exact Top-K, and low-rank bilinear `CandidateSelector`), `dspark` (tree), `ngram`, and `hybrid`, including lossless Leviathan rejection sampling for `T > 0` and zero-replay GDN/PLE state snapshots.
 - **Built-In OpenAI-Compatible HTTP/SSE Server**: `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming), exact chat & XML tool-calling templates for Qwen4 and MiniCPM5, incremental SSE tool-argument streaming, `<think>` -> `reasoning_content` parsing, and dual-slot multi-turn prefix caching (`slot 0` System+Tools, `slot 1` last turn end-of-prompt).
 
 ---
@@ -70,7 +70,7 @@ cmake --build build -j"$(nproc)"
 This produces three binaries in `build/`:
 - `build/rocmfpx-engine` — main CLI, benchmark, perplexity, OpenAI HTTP/SSE server, and embedded Web Dashboard
 - `build/rocmfpx-quantize` — standalone multithreaded `.safetensors` / `.gguf` quantizer & pre-swizzler
-- `build/test-rocmfpx-engine` — 7-test GPU self-test suite (preswizzle/GEMV/WMMA parity, Hadamard-256 involution, all 7 speculative modes, 2-GPU RCCL AllReduce, chunked WY GDN parity, FP16-WMMA FA2, and `Q8_0` KV Split-KV)
+- `build/test-rocmfpx-engine` — 8-test GPU self-test suite (preswizzle/GEMV/WMMA parity including `Q2_0_ROCME8`/`Q2_0_ROCMFPX`/`Q6_0_ROCMFPX`, Hadamard-256 involution, all 7 speculative modes, 2-GPU RCCL AllReduce, chunked WY GDN parity, FP16-WMMA FA2, `Q8_0` KV Split-KV, and DFlash2 dynamic-conv/sliding-attn/Top-K kernels)
 
 Verify your build before running models:
 
@@ -191,6 +191,9 @@ Open **`http://127.0.0.1:8095/`** in any browser for:
 Or use the included launcher scripts:
 
 ```bash
+# Qwen3.8-Flash-Next (512x56B) launcher (defaults to Hybrid DFlash2 B=8 + Web Dashboard; supports --dflash2, --mtp, --none, --lan)
+ROCMFPX_QWEN38_DIR=/path/to/qwen3.8-flash-next ./start-qwen38.sh --lan
+
 # Qwen4 launcher (supports --q4t, --q3t, --single, --dual, --dflash2, --f16-kv, --port)
 ROCMFPX_MODEL_DIR=/path/to/qwen4/quants ./start-server.sh
 
@@ -301,6 +304,25 @@ All results below were measured on **2× AMD Radeon AI PRO R9700 (`gfx1201`, 32 
 
 ---
 
+### C. `Qwen3.8-Flash-Next` (48L Hybrid GDN + Full-Attn GQA-12 + 512E/10A MoE + Separate HC + 50.4 GiB SSD PLE + Real DFlash2 & `blk.48` MTP, 256K Native Context)
+
+Native pre-swizzled `rocmfpx_v1` `.safetensors` (`Qwen3.8-Flash-Next-Q2_0_ROCME8.safetensors`, `82.70 GiB` total including `50.35 GiB` NVMe SSD PLE, repacked from `.gguf` at **`1,102 MB/s`** in `76.9 s`) paired with the official **5-layer DFlash2** block-diffusion drafter (`1.2 GiB` BF16 + `254 MiB` mmap'd bilinear selector codebooks) or `blk.48` `Q4_0_ROCMI4` MTP (`1.30 GiB`, repacked at `1,034 MB/s`), tested on **2× R9700 TP** (`--devices 1,0 --ctx 8192 --batch 1024 --kv-type f16`, `100%` non-PLE VRAM-resident: `18.1–20.1 GiB` on Rank 0, `18.0–18.4 GiB` on Rank 1, `10.6 MiB` Host RAM):
+
+| Mode / Benchmark (`Qwen3.8-Flash-Next-Q2_0_ROCME8.safetensors`) | Throughput (Median / Peak) | Mean Accepted Len | Draft / Verify Latency | VRAM (`GPU[1]` / `GPU[0]`) |
+|---|---:|---:|---:|---:|
+| **Prefill `PP512` (`--batch 1024`, F16 KV)** | **`3,151.6 tok/s`** (`162.5 ms` TTFT) | — | — | `18.07 / 17.96 GiB` |
+| **Prefill `PP2048` (`--batch 1024`, F16 KV)** | **`3,846.9 tok/s`** (`532.4 ms` TTFT) | — | — | `18.07 / 17.96 GiB` |
+| **Plain Autoregressive (`--spec none`, TG128)** | **`72.19` / `72.81 tok/s`** | `1.00` | `13.7 ms/tok` | `18.07 / 17.96 GiB` |
+| **Real DFlash2 (`--spec dflash2 --block-size 4`, TG128)** | **`94.63` / `101.10 tok/s`** *(107.34 at 64 tok)* | `2.67–2.78` | `3.56–3.70 ms` / `21.3–25.6 ms` | `19.68 / 18.13 GiB` |
+| **Real DFlash2 (`--spec dflash2 --block-size 8`, TG128)** | **`95.80` / `99.12 tok/s`** | `3.12` | `3.90 ms` / `26.6 ms` | `19.91 / 18.36 GiB` |
+| **Hybrid (`--spec hybrid --block-size 8`, DFlash2 + N-gram)** | **`136.02` / `136.56 tok/s` (`1.88×`)** | **`4.74`** | **`3.48 ms`** / `29.2 ms` | `19.91 / 18.36 GiB` |
+| **`blk.48` MTP (`--spec mtp-greedy --draft-len 4`, TG128)** | `44.47` / `45.71 tok/s` | `2.84` | `6.95 ms` / `54.2 ms` | `20.08 / 18.19 GiB` |
+
+- **Pre-Swizzled `.safetensors` (`rocmfpx_v1`) vs `.gguf` Load Time (82.70 GiB, 2× TP)**: **`18.01 s`** vs **`47.22 s`** (**`2.62×` faster startup**, **29.2 s saved** per launch, zero runtime slowdown!).
+- **Self-Test & Kernel Parity**: All 8 GPU self-tests pass (`test-rocmfpx-engine`, including `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA and `[TEST 8]` DFlash2 HC mean `0.00e+00`, dynamic causal conv `9.54e-07`, non-causal sliding attention `1.50e-07`, exact `Top-16` over `248,320` vocab).
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE) (`Copyright (c) 2025-2026 Carlo Pasquale (Charlie12345)`).
@@ -333,10 +355,11 @@ src/
   server.cpp                 # POSIX HTTP/1.1 + SSE server, GPU telemetry, HF downloader, upload & quantizer jobs
   quantize.cpp               # Standalone rocmfpx-quantize CLI (GGUF/BF16 -> pre-swizzled .safetensors)
   cli.cpp                    # CLI entrypoint
-  tests.cpp                  # 7-test GPU verification suite
+  tests.cpp                  # 8-test GPU verification suite (incl. ROCME8/FP2/FP6 & DFlash2)
 scripts/
   run_humaneval_plus.py      # Official EvalPlus HumanEval / HumanEval+ runner
   test_long_context.py       # Long-context Needle-in-a-Haystack harness
+start-qwen38.sh              # Qwen3.8-Flash-Next 2x R9700 pre-swizzled .safetensors + DFlash2 launcher
 start-server.sh              # Qwen4-35B-A3B 2x R9700 1M-ctx server launcher
 start-minicpm5.sh            # MiniCPM5-15B-A2.5B 2x R9700 512K-ctx server launcher
 BENCHMARK_REPORT.md          # Detailed reproducibility logs and sprint metrics

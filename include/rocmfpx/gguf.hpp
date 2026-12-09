@@ -89,6 +89,20 @@ struct ModelConfig {
     bool        has_attn_gate     = false; // Qwen3.5 / Qwen4 joint Q+gate attention output sigmoid gate
     bool        has_sep_attn_gate = false; // Separate blk.{i}.attn_gate.weight on full-attention layers (MiniCPM5)
     bool        tied_embeddings   = false;
+
+    // DFlash2 block-diffusion drafter metadata (parsed from HF config.json)
+    struct DFlash2Config {
+        bool                 enabled          = false;
+        int32_t              block_size       = 8;
+        int32_t              mask_token_id    = -1;
+        int32_t              conv_kernel_size = 2;
+        int32_t              conv_group_size  = 16;
+        int32_t              selector_rank    = 256;
+        int32_t              selector_top_k   = 16;
+        int32_t              sliding_window   = 2048;
+        std::vector<int32_t> target_layer_ids;
+    };
+    DFlash2Config dflash2;
 };
 
 class SimpleTokenizer {

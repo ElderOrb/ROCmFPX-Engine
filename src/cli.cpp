@@ -279,7 +279,7 @@ int main(int argc, char ** argv) {
     std::printf("ROCmFPX Engine Loaded: arch=%s name='%s' layers=%u embd=%u heads=%u/%u experts=%u/%u hadamard=%u\n",
                 cfg.architecture.c_str(), cfg.name.c_str(), cfg.n_layer, cfg.n_embd,
                 cfg.n_head, cfg.n_head_kv, cfg.n_expert, cfg.n_expert_used, cfg.hadamard_block_size);
-    std::printf("GPUs=%zu (%s%s%s, RCCL=%s, P2P=%s, Preswizzled=%zu tensors, MTP=%s, KV=%s, ctx=%d/%u) | Tier1 HostRAM=%.1f MiB | Tier2 SSD=%.1f MiB\n",
+    std::printf("GPUs=%zu (%s%s%s, RCCL=%s, P2P=%s, Preswizzled=%zu tensors, Draft=%s, KV=%s, ctx=%d/%u) | Tier1 HostRAM=%.1f MiB | Tier2 SSD=%.1f MiB\n",
                 opts.mem.device_ids.size(),
                 ms.gpu_arch[0].empty() ? "unknown" : ms.gpu_arch[0].c_str(),
                 ms.gpu_is_uma[0] ? " UMA" : "",
@@ -287,7 +287,7 @@ int main(int argc, char ** argv) {
                 engine.comm().is_distributed() ? "ON" : "OFF",
                 engine.comm().p2p_enabled() ? "ON" : "OFF",
                 ms.preswizzled_tensors,
-                engine.has_mtp() ? "ON" : "OFF",
+                engine.has_dflash2() ? "DFlash2" : (engine.has_mtp() ? "MTP" : "OFF"),
                 engine.options().kv_type == rocmfpx::KvCacheType::Q8_0 ? "Q8_0" : "F16",
                 engine.max_seq_len(), cfg.n_ctx_train,
                 ms.host_pinned_bytes / 1048576.0,

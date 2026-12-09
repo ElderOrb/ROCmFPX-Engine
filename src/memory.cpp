@@ -267,10 +267,13 @@ bool MemoryManager::init(const MemoryPolicy & policy) {
         (void) hipMemGetInfo(&free_b, &total_b);
         if (policy_.vram_budget_mb > 0) {
             vram_limit_per_gpu_[r] = policy_.vram_budget_mb * 1024ull * 1024ull;
-        } else {
+        } else if (stats_.gpu_is_uma[r]) {
             // Unified-memory APUs (Strix Point / Strix Halo / Gorgon) can safely utilize up to 90% of unified pool.
-            const double frac = stats_.gpu_is_uma[r] ? 0.90 : 0.85;
-            vram_limit_per_gpu_[r] = (size_t) (double(free_b) * frac);
+            vram_limit_per_gpu_[r] = (size_t) (double(free_b) * 0.90);
+        } else {
+            // Discrete GPUs: reserve min(15%, 1.25 GiB) headroom for KV cache + scratch so 17+ GiB MoE shards stay 100% VRAM-resident.
+            const size_t reserve = std::min<size_t>((size_t) (double(free_b) * 0.15), 1280ull * 1024 * 1024);
+            vram_limit_per_gpu_[r] = (free_b > reserve) ? (free_b - reserve) : (size_t) (double(free_b) * 0.85);
         }
     }
     return true;
@@ -346,6 +349,91 @@ void MemoryManager::preswizzle_tile16(const uint8_t * src, uint8_t * dst,
                     for (int r = 0; r < 16; ++r) {
                         const int64_t rr = t * 16 + r;
                         dw[r] = (rr < n_rows) ? s32[(size_t) rr * row_words + (size_t) bk * n_words + w] : 0u;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // For Q2_0_ROCME8 (9B = 4B signs + 4B idx + 1B e): 16 rows x 1 K-block = 144 bytes (2x 64B coalesced + 16B e!).
+    if (type == TensorType::Q2_0_ROCME8) {
+        const size_t tile_blk_bytes = 16 * 9;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db  = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * s32 = (uint32_t *) db;
+                uint32_t * i32 = (uint32_t *) (db + 64);
+                uint8_t *  sc  = db + 128;
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 9;
+                        uint32_t sv, iv;
+                        std::memcpy(&sv, sb,     4);
+                        std::memcpy(&iv, sb + 4, 4);
+                        s32[r] = sv;
+                        i32[r] = iv;
+                        sc[r]  = sb[8];
+                    } else {
+                        s32[r] = 0; i32[r] = 0; sc[r] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // For Q2_0_ROCMFPX (10B = 8B qs + 2B e[2]): 16 rows x 1 K-block = 160 bytes.
+    if (type == TensorType::Q2_0_ROCMFPX) {
+        const size_t tile_blk_bytes = 16 * 10;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db  = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * q32 = (uint32_t *) db;
+                uint16_t * e16 = (uint16_t *) (db + 128);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 10;
+                        uint32_t w[2]; uint16_t ev;
+                        std::memcpy(w,   sb,     8);
+                        std::memcpy(&ev, sb + 8, 2);
+                        q32[0 * 16 + r] = w[0];
+                        q32[1 * 16 + r] = w[1];
+                        e16[r] = ev;
+                    } else {
+                        q32[0 * 16 + r] = 0; q32[1 * 16 + r] = 0; e16[r] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // For Q6_0_ROCMFPX (26B = 24B qs + 2B e[2]): 16 rows x 1 K-block = 416 bytes.
+    if (type == TensorType::Q6_0_ROCMFPX) {
+        const size_t tile_blk_bytes = 16 * 26;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db  = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * q32 = (uint32_t *) db;
+                uint16_t * e16 = (uint16_t *) (db + 384);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 26;
+                        uint32_t w[6]; uint16_t ev;
+                        std::memcpy(w,   sb,      24);
+                        std::memcpy(&ev, sb + 24,  2);
+                        for (int k = 0; k < 6; ++k) q32[k * 16 + r] = w[k];
+                        e16[r] = ev;
+                    } else {
+                        for (int k = 0; k < 6; ++k) q32[k * 16 + r] = 0;
+                        e16[r] = 0;
                     }
                 }
             }
@@ -470,6 +558,77 @@ void MemoryManager::unswizzle_tile16(const uint8_t * src, uint8_t * dst,
                     for (int r = 0; r < 16; ++r) {
                         const int64_t rr = t * 16 + r;
                         if (rr < n_rows) d32[(size_t) rr * row_words + (size_t) bk * n_words + w] = sw[r];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (type == TensorType::Q2_0_ROCME8) {
+        const size_t tile_blk_bytes = 16 * 9;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                const uint8_t *  sb  = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * s32 = (const uint32_t *) sb;
+                const uint32_t * i32 = (const uint32_t *) (sb + 64);
+                const uint8_t *  sc  = sb + 128;
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 9;
+                        uint32_t sv = s32[r], iv = i32[r];
+                        std::memcpy(db,     &sv, 4);
+                        std::memcpy(db + 4, &iv, 4);
+                        db[8] = sc[r];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (type == TensorType::Q2_0_ROCMFPX) {
+        const size_t tile_blk_bytes = 16 * 10;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                const uint8_t *  sb  = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * q32 = (const uint32_t *) sb;
+                const uint16_t * e16 = (const uint16_t *) (sb + 128);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 10;
+                        uint32_t w[2] = { q32[0 * 16 + r], q32[1 * 16 + r] };
+                        uint16_t ev = e16[r];
+                        std::memcpy(db,     w,   8);
+                        std::memcpy(db + 8, &ev, 2);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (type == TensorType::Q6_0_ROCMFPX) {
+        const size_t tile_blk_bytes = 16 * 26;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                const uint8_t *  sb  = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * q32 = (const uint32_t *) sb;
+                const uint16_t * e16 = (const uint16_t *) (sb + 384);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 26;
+                        uint32_t w[6];
+                        for (int k = 0; k < 6; ++k) w[k] = q32[k * 16 + r];
+                        uint16_t ev = e16[r];
+                        std::memcpy(db,      w,   24);
+                        std::memcpy(db + 24, &ev,  2);
                     }
                 }
             }
@@ -635,6 +794,8 @@ bool MemoryManager::load_tensor(const GgufFile & file,
         (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
          ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
          ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
+         ti.type == TensorType::Q2_0_ROCME8 || ti.type == TensorType::Q2_0_ROCMFPX ||
+         ti.type == TensorType::Q6_0_ROCMFPX ||
          ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K) &&
         ((ti.n_dims == 2 && ti.ne[1] >= 16) || (ti.n_dims == 3 && (ti.ne[1] % 16 == 0)));
 
@@ -781,6 +942,8 @@ bool MemoryManager::load_tensor(const GgufFile & file,
             (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
              ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
              ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
+             ti.type == TensorType::Q2_0_ROCME8 || ti.type == TensorType::Q2_0_ROCMFPX ||
+             ti.type == TensorType::Q6_0_ROCMFPX ||
              ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K) &&
             ((ti.n_dims == 2 && out.ne[1] >= 16) || (ti.n_dims == 3 && (out.ne[1] % 16 == 0)))) {
             const int64_t n_planes   = out.ne[2] * out.ne[3];
@@ -936,6 +1099,8 @@ bool MemoryManager::load_tensor_ranges(const GgufFile & file,
         (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
          ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
          ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
+         ti.type == TensorType::Q2_0_ROCME8 || ti.type == TensorType::Q2_0_ROCMFPX ||
+         ti.type == TensorType::Q6_0_ROCMFPX ||
          ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K);
 
     // Zero-CPU-preswizzle range gather for pre-swizzled tensors on disk!

@@ -57,7 +57,8 @@ struct KernelContext {
     int32_t *       moe_sorted_idx    = nullptr; // [max_tokens * max_k] (packed tok*k + slot)
     int32_t *       moe_inv_idx       = nullptr; // [max_tokens * max_k] (tok*k + slot -> sorted_entry, zero-atomic!)
     float *         d_splitk_buf      = nullptr; // [16 * 8192] zero-memset Split-K partial sums (512 KB in L3!)
-    float *         moe_gathered_x    = nullptr; // [max_tokens * max_k * d_model]
+    float *         moe_gathered_x    = nullptr; // [max_tokens * max_k * d_model] (lazily allocated for fallback MoE)
+    size_t          moe_gathered_bytes = 0;
     float *         moe_inter_gate    = nullptr; // [max_tokens * max_k * d_ff_exp]
     float *         moe_inter_up      = nullptr; // [max_tokens * max_k * d_ff_exp]
     float *         moe_inter_out     = nullptr; // [max_tokens * max_k * d_model]
@@ -68,7 +69,7 @@ struct KernelContext {
     void *          moe_stage_d       = nullptr; // per-expert Tier-1 HOST_RAM DMA staging (down)
     size_t          moe_stage_bytes   = 0;
 
-    bool init(int dev, size_t max_weight_elems, size_t max_act_elems, hipStream_t stream);
+    bool init(int dev, size_t max_weight_elems, size_t max_act_elems, hipStream_t stream, bool need_fwht = true);
     bool init_moe(int max_tokens, int max_experts, int max_k, int d_model, int d_ff_exp);
     void destroy();
 };
@@ -263,7 +264,8 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
                         float * d_hc_xn, float * d_hc_lo_inj, float * d_hc_lo, float * d_hc_inject,
                         float * d_hc_gate, float * out_mixed, hipStream_t stream,
                         bool norm_q8_ready = false, bool norm_bf16_ready = false,
-                        uint16_t * out_mixed_bf16 = nullptr);
+                        uint16_t * out_mixed_bf16 = nullptr,
+                        const DeviceTensor * w_inject = nullptr);
 // Fused HC Combine + Next Sub-Layer HC RMSNorm -> xn + Q8 (eliminates 80 k_hc_norm_to_q8 launches/tok!).
 bool launch_hc_combine_norm_q8(KernelContext & kctx, float * res_hc, const float * block_out,
                                const float * inject, const float * w_next_norm, float * next_xn,
@@ -321,6 +323,29 @@ void launch_mtp_eh_concat(const float * e_norm, const float * h_norm, float * eh
                           int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
 void launch_quant_bf16_to_rocmi4_swiz(const uint16_t * src_bf16, uint8_t * dst_swiz,
                                       int64_t n_rows, int64_t n_cols, hipStream_t stream);
+
+// 14d. DFlash2 Block-Diffusion Drafter Helpers (Target Feature Capture, Dynamic Conv, Non-Causal Sliding Attn, Top-K)
+void launch_hc_mean_capture(const float * res_hc, float * dst_feats,
+                            int64_t n_tokens, int64_t d_model, int hc,
+                            int slot, int n_slots, hipStream_t stream);
+void launch_dflash2_conv(const float * x, const float * dyn, const float * base_kernel,
+                         float * out, int64_t B, int64_t D,
+                         int k_size, int group_size, int side, hipStream_t stream);
+void launch_dflash2_qk_norm_rope(float * q, float * k,
+                                 const float * q_norm_w, const float * k_norm_w,
+                                 int64_t B, int64_t pos_start,
+                                 int64_t n_head, int64_t n_head_kv,
+                                 int64_t head_dim, float freq_base, float norm_eps,
+                                 hipStream_t stream);
+void launch_dflash2_attn(const float * q_blk,
+                         const uint16_t * k_ctx, const uint16_t * v_ctx,
+                         const float * k_blk, const float * v_blk,
+                         float * out, int64_t B, int64_t ctx_len, int64_t sliding_window,
+                         int64_t n_head, int64_t n_head_kv, int64_t head_dim,
+                         int64_t max_seq, float scale, hipStream_t stream);
+void launch_topk_f32(const float * logits, int32_t * out_ids, float * out_vals,
+                     int64_t n_slots, int64_t vocab_size, int top_k,
+                     hipStream_t stream, KernelContext * kctx = nullptr);
 
 // 15. GPU-resident Argmax & Top-2 (zero full-vocab D2H copy during greedy decode, MTP, & DSpark!).
 void launch_argmax_f32(const float * logits, int32_t * out_ids, float * out_vals,

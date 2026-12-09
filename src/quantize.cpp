@@ -363,9 +363,15 @@ bool is_sensitive_tensor(const std::string & name) {
 bool should_preswizzle_tensor(const std::string & name, TensorType type, uint32_t n_dims, const int64_t ne[4]) {
     if (name == "token_embd.weight") return false; // row-indexed embedding table!
     if (name.find("per_layer_token_embd") != std::string::npos) return false;
+    if (name.find("ssm_alpha") != std::string::npos) return false;
+    if (name.find("ssm_beta.weight") != std::string::npos) return false;
+    if (name.find("ffn_gate_inp") != std::string::npos) return false;
+    if (name.find("_inject.weight") != std::string::npos) return false;
     if (type != TensorType::Q2_T_ROCMFPX && type != TensorType::Q3_T_ROCMFPX &&
         type != TensorType::Q4_T_ROCMFPX && type != TensorType::Q4_0_ROCMI4 &&
         type != TensorType::Q4_0_ROCMFP4_FAST &&
+        type != TensorType::Q2_0_ROCME8 && type != TensorType::Q2_0_ROCMFPX &&
+        type != TensorType::Q6_0_ROCMFPX &&
         type != TensorType::Q8_0 && type != TensorType::Q6_K) {
         return false;
     }
