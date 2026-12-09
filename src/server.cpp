@@ -164,12 +164,14 @@ std::string render_content_field(const Json * content) {
     return json_dump(*content);
 }
 
-std::string render_tools_block(const Json * tools, ParamTypeMap & param_types, bool is_minicpm5 = false) {
+std::string render_tools_block(const Json * tools, ParamTypeMap & param_types, bool is_minicpm5 = false, bool is_qwen38 = false) {
     if (!tools || !tools->is_arr() || tools->arr.empty()) return "";
     std::string out = is_minicpm5
         ? "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-        : "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-          "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        : (is_qwen38
+            ? "# Tools\n\nYou have access to the following functions:\n\n<tools>\n"
+            : "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+              "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
     for (const auto & tool : tools->arr) {
         if (!tool.is_obj()) continue;
         const Json * fn = tool.get("function");
@@ -233,6 +235,16 @@ std::string render_tools_block(const Json * tools, ParamTypeMap & param_types, b
                "- When calling a function, return an XML object within <function ... </function> using:\n"
                "<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n"
                "- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>";
+    } else if (is_qwen38) {
+        out += "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+               "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+               "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n"
+               "</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+               "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+               "- Required parameters MUST be specified\n"
+               "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+               "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+               "</IMPORTANT>";
     } else {
         out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
                "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
@@ -284,17 +296,178 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
         preserve_thinking = ctk->get("preserve_thinking")->bval;
     }
 
-    std::string effort = "high";
+    const bool is_qwen38 = (cfg.architecture == "qwen4exp");
+    std::string effort = is_qwen38 ? "xhigh" : "high";
     if (j_re && j_re->is_str() && !j_re->sval.empty()) {
         effort = j_re->sval;
-        if (effort == "medium") effort = "high";
-        if (effort == "none")   effort = "off";
+        if (is_qwen38) {
+            if (effort == "high") effort = "xhigh";
+            if (effort == "none") effort = "off";
+            if (effort != "xhigh" && effort != "medium" && effort != "low" && effort != "off") effort = "xhigh";
+        } else {
+            if (effort == "medium") effort = "high";
+            if (effort == "none")   effort = "off";
+        }
     }
     if (j_et && j_et->is_bool()) {
         if (!j_et->bval) effort = "off";
-        else if (effort == "off") effort = "high";
+        else if (effort == "off") effort = is_qwen38 ? "xhigh" : "high";
     }
     res.thinking_active = (effort != "off");
+
+    if (is_qwen38) {
+        // Exact official Qwen3.8-Flash-Next (qwen4exp) GGUF tokenizer.chat_template!
+        const std::string tools_str = render_tools_block(req.get("tools"), res.param_types, /*is_minicpm5=*/false, /*is_qwen38=*/true);
+        std::vector<const Json *> msgs;
+        if (const Json * j_msgs = req.get("messages"); j_msgs && j_msgs->is_arr()) {
+            for (const auto & m : j_msgs->arr) {
+                if (m.is_obj()) msgs.push_back(&m);
+            }
+        }
+
+        // Merge leading system/developer messages into one system block.
+        size_t num_sys = 0;
+        std::string merged_system;
+        while (num_sys < msgs.size()) {
+            const std::string r = msgs[num_sys]->str_or("role");
+            if (r != "system" && r != "developer") break;
+            const std::string sc = trim_ws(render_content_field(msgs[num_sys]->get("content")));
+            if (!sc.empty()) {
+                if (!merged_system.empty()) merged_system.push_back('\n');
+                merged_system += sc;
+            }
+            ++num_sys;
+        }
+
+        std::string reasoning_instr;
+        if (res.thinking_active) {
+            if (effort == "xhigh") {
+                reasoning_instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+            } else if (effort == "low") {
+                reasoning_instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+            }
+            // effort == "medium" intentionally leaves reasoning_instr empty per official template!
+        }
+
+        if (!tools_str.empty() || !merged_system.empty() || !reasoning_instr.empty()) {
+            push_ctrl(id_im_start, "<|im_start|>");
+            std::string sys_body = "system\n";
+            if (!tools_str.empty()) {
+                if (!reasoning_instr.empty()) sys_body += reasoning_instr + "\n\n";
+                sys_body += tools_str;
+                if (!merged_system.empty()) sys_body += "\n\n" + merged_system;
+            } else if (!merged_system.empty()) {
+                if (!reasoning_instr.empty()) sys_body += reasoning_instr + "\n\n";
+                sys_body += merged_system;
+            } else {
+                sys_body += reasoning_instr;
+            }
+            push_text(sys_body, false);
+            push_ctrl(id_im_end, "<|im_end|>");
+            push_text("\n", false);
+        }
+        res.prefix_ckpt_len = (int) res.tokens.size();
+
+        int last_query_idx = (int) msgs.size() - 1;
+        for (int i = (int) msgs.size() - 1; i >= (int) num_sys; --i) {
+            if (msgs[(size_t) i]->str_or("role") == "user") {
+                const std::string c = trim_ws(render_content_field(msgs[(size_t) i]->get("content")));
+                const bool is_tr = (c.size() >= 31 && c.compare(0, 15, "<tool_response>") == 0 &&
+                                    c.compare(c.size() - 16, 16, "</tool_response>") == 0);
+                if (!is_tr) {
+                    last_query_idx = i;
+                    break;
+                }
+            }
+        }
+
+        for (size_t i = num_sys; i < msgs.size(); ++i) {
+            const Json & m = *msgs[i];
+            std::string role = m.str_or("role");
+            if (role == "developer") role = "system";
+            const std::string content = trim_ws(render_content_field(m.get("content")));
+
+            if (role == "user" || role == "system") {
+                push_ctrl(id_im_start, "<|im_start|>");
+                push_text(role + "\n" + content, false);
+                push_ctrl(id_im_end, "<|im_end|>");
+                push_text("\n", false);
+            } else if (role == "assistant") {
+                std::string reasoning;
+                if (const Json * rc = m.get("reasoning_content")) reasoning = trim_ws(render_content_field(rc));
+                else if (const Json * r = m.get("reasoning"))     reasoning = trim_ws(render_content_field(r));
+
+                push_ctrl(id_im_start, "<|im_start|>");
+                push_text("assistant\n", false);
+                if (preserve_thinking || (int) i > last_query_idx) {
+                    push_ctrl(id_think_s, "<think>");
+                    push_text("\n" + reasoning + "\n", false);
+                    push_ctrl(id_think_e, "</think>");
+                    push_text("\n\n" + content, false);
+                } else {
+                    push_text(content, false);
+                }
+
+                if (const Json * tcs = m.get("tool_calls"); tcs && tcs->is_arr()) {
+                    for (size_t ti = 0; ti < tcs->arr.size(); ++ti) {
+                        const Json & tc = tcs->arr[ti];
+                        if (!tc.is_obj()) continue;
+                        const Json * fn = tc.get("function");
+                        const std::string name = (fn && fn->is_obj()) ? fn->str_or("name") : tc.str_or("name");
+                        const Json * jargs = (fn && fn->is_obj()) ? fn->get("arguments") : tc.get("arguments");
+                        Json parsed_args;
+                        const Json * args_obj = nullptr;
+                        if (jargs && jargs->is_obj()) {
+                            args_obj = jargs;
+                        } else if (jargs && jargs->is_str() && !trim_ws(jargs->sval).empty()) {
+                            JsonParser jp(jargs->sval);
+                            if (jp.parse(parsed_args) && parsed_args.is_obj()) args_obj = &parsed_args;
+                        }
+                        if (ti == 0 && !content.empty()) push_text("\n\n", false);
+                        else if (ti > 0)                 push_text("\n", false);
+                        push_ctrl(id_tc_s, "<tool_call>");
+                        std::string body = "\n<function=" + name + ">\n";
+                        if (args_obj) {
+                            for (size_t k = 0; k < args_obj->keys.size(); ++k) {
+                                body += "<parameter=" + args_obj->keys[k] + ">\n";
+                                body += args_obj->vals[k].is_str() ? args_obj->vals[k].sval : json_dump(args_obj->vals[k]);
+                                body += "\n</parameter>\n";
+                            }
+                        }
+                        body += "</function>\n";
+                        push_text(body, false);
+                        push_ctrl(id_tc_e, "</tool_call>");
+                    }
+                }
+                push_ctrl(id_im_end, "<|im_end|>");
+                push_text("\n", false);
+            } else if (role == "tool") {
+                const bool first_in_run = (i == num_sys || msgs[i - 1]->str_or("role") != "tool");
+                const bool last_in_run  = (i + 1 == msgs.size() || msgs[i + 1]->str_or("role") != "tool");
+                if (first_in_run) {
+                    push_ctrl(id_im_start, "<|im_start|>");
+                    push_text("user", false);
+                }
+                push_text("\n<tool_response>\n" + content + "\n</tool_response>", false);
+                if (last_in_run) {
+                    push_ctrl(id_im_end, "<|im_end|>");
+                    push_text("\n", false);
+                }
+            }
+        }
+
+        push_ctrl(id_im_start, "<|im_start|>");
+        push_text("assistant\n", false);
+        push_ctrl(id_think_s, "<think>");
+        if (res.thinking_active) {
+            push_text("\n", false);
+        } else {
+            push_text("\n\n", false);
+            push_ctrl(id_think_e, "</think>");
+            push_text("\n\n", false);
+        }
+        return res;
+    }
 
     const bool is_minicpm5 = (cfg.architecture == "minicpm5_moe");
     if (is_minicpm5) {
@@ -2324,16 +2497,33 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             }
             max_tokens = std::max(1, std::min(max_tokens, engine.max_seq_len() - 64));
 
+            // Build exact model chat + tool-call token prompt first so we know whether thinking is active.
+            const SimpleTokenizer & tok = engine.tokenizer();
+            PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), body);
+            if ((int) pbr.tokens.size() >= engine.max_seq_len() - 32) {
+                send_json_response(cfd, 400, "Bad Request",
+                                   "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}");
+                ::close(cfd);
+                return;
+            }
+            const int avail = std::max(1, engine.max_seq_len() - (int) pbr.tokens.size() - 32);
+            max_tokens = std::min(max_tokens, avail);
+
             SamplingParams sp;
             const bool is_minicpm5 = (engine.config().architecture == "minicpm5_moe");
-            const bool has_temp = (body.get("temperature") && body.get("temperature")->is_num());
-            // Default to official coding/thinking sampling when client omits temperature; explicit temperature=0 runs exact greedy.
-            sp.temperature        = (float) body.num_or("temperature", 0.6);
-            sp.top_p              = (float) body.num_or("top_p", has_temp ? 1.0 : 0.95);
-            sp.top_k              = (int)   body.int_or("top_k", has_temp ? 0   : 20);
+            const bool is_qwen38   = (engine.config().architecture == "qwen4exp");
+            const bool has_temp    = (body.get("temperature") && body.get("temperature")->is_num());
+            const double def_temp  = is_qwen38 ? (pbr.thinking_active ? 1.0 : 0.7) : 0.6;
+            const double req_temp  = body.num_or("temperature", def_temp);
+            const bool   is_zero_t = (has_temp && req_temp <= 1e-6);
+            // Official sampling defaults when client omits parameters; explicit temperature=0 runs exact greedy.
+            sp.temperature        = (float) req_temp;
+            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95)));
+            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_qwen38 ? 20 : (has_temp ? 0 : 20)));
             sp.min_p              = (float) body.num_or("min_p", 0.0);
             sp.repetition_penalty = (float) body.num_or("repetition_penalty", 1.0);
-            sp.presence_penalty   = (float) body.num_or("presence_penalty", (has_temp || is_minicpm5) ? 0.0 : 1.5);
+            sp.presence_penalty   = (float) body.num_or("presence_penalty",
+                                                        (has_temp || is_minicpm5) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
             sp.frequency_penalty  = (float) body.num_or("frequency_penalty", 0.0);
             sp.seed               = (uint64_t) std::max<int64_t>(0, body.int_or("seed", 0));
             sp.cache_prompt       = body.bool_or("cache_prompt", true);
@@ -2347,18 +2537,6 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     }
                 }
             }
-
-            // Build exact Qwen4 chat + tool-call token prompt
-            const SimpleTokenizer & tok = engine.tokenizer();
-            PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), body);
-            if ((int) pbr.tokens.size() >= engine.max_seq_len() - 32) {
-                send_json_response(cfd, 400, "Bad Request",
-                                   "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}");
-                ::close(cfd);
-                return;
-            }
-            const int avail = std::max(1, engine.max_seq_len() - (int) pbr.tokens.size() - 32);
-            max_tokens = std::min(max_tokens, avail);
 
             const int32_t id_im_end    = tok.find_token_id("<|im_end|>");
             const int32_t id_eot       = tok.find_token_id("<|endoftext|>");

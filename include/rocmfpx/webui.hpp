@@ -1030,19 +1030,37 @@ tbody tr:last-child td { border-bottom: none; }
           </div>
 
           <div class="param-group">
+            <div class="param-head"><span>Reasoning Effort</span></div>
+            <select id="p-effort" style="padding:7px 10px; font-size:12.5px;">
+              <option value="low">Low (brief, fastest)</option>
+              <option value="medium" selected>Medium (balanced)</option>
+              <option value="xhigh">High / xhigh (deep)</option>
+            </select>
+          </div>
+
+          <div class="param-group">
             <div class="param-head">
               <span>Temperature</span>
-              <span id="p-temp-val" class="mono tnum">0.00</span>
+              <span id="p-temp-val" class="mono tnum">0.70</span>
             </div>
-            <input id="p-temp" type="range" min="0" max="1.2" step="0.05" value="0">
+            <input id="p-temp" type="range" min="0" max="1.2" step="0.05" value="0.7">
+          </div>
+
+          <div class="param-group">
+            <div class="param-head">
+              <span>Presence Penalty</span>
+              <span id="p-pres-val" class="mono tnum">1.20</span>
+            </div>
+            <input id="p-pres" type="range" min="0" max="2.0" step="0.1" value="1.2">
+            <div class="muted" style="font-size:11px;">Breaks repetition loops on 2-bit quants (0 = off).</div>
           </div>
 
           <div class="param-group">
             <div class="param-head">
               <span>Max Tokens</span>
-              <span id="p-max-val" class="mono tnum">1024</span>
+              <span id="p-max-val" class="mono tnum">4096</span>
             </div>
-            <input id="p-max" type="range" min="128" max="4096" step="128" value="1024">
+            <input id="p-max" type="range" min="256" max="16384" step="256" value="4096">
           </div>
 
           <div class="param-group">
@@ -1796,7 +1814,9 @@ window.copyB64 = function(b64) {
 
 // Chat Playground Controls
 $('#p-temp').addEventListener('input', e => $('#p-temp-val').textContent = Number(e.target.value).toFixed(2));
+$('#p-pres').addEventListener('input', e => $('#p-pres-val').textContent = Number(e.target.value).toFixed(2));
 $('#p-max').addEventListener('input', e => $('#p-max-val').textContent = e.target.value);
+$('#p-think').addEventListener('change', e => { $('#p-effort').disabled = !e.target.checked; });
 
 const chatInput = $('#chat-input');
 chatInput.addEventListener('input', () => {
@@ -1860,7 +1880,12 @@ async function sendChat() {
   el.body.innerHTML = '<span class="muted">Thinking...</span>';
 
   let thinkDet = null, thinkBody = null, thinkSum = null;
-  let fullC = '', fullR = '', tokEst = 0;
+  let fullC = '', fullR = '', tokEst = 0, usageTok = 0, finishReason = '';
+  const maxTokReq = Number($('#p-max').value);
+  const tempReq   = Number($('#p-temp').value);
+  const presReq   = Number($('#p-pres').value);
+  const thinkOn   = $('#p-think').checked;
+  const effortReq = $('#p-effort').value;
   const t0 = performance.now();
   let tFirst = 0;
 
@@ -1870,18 +1895,27 @@ async function sendChat() {
   $('#chat-speed-pill').textContent = 'Streaming...';
 
   try {
+    const reqBody = {
+      model: latestStatus?.model_alias || 'rocmfpx',
+      messages: reqMsgs,
+      stream: true,
+      temperature: tempReq,
+      presence_penalty: presReq,
+      max_tokens: maxTokReq,
+      chat_template_kwargs: {
+        enable_thinking: thinkOn,
+        reasoning_effort: effortReq
+      }
+    };
+    if (tempReq > 0) {
+      reqBody.top_p = thinkOn ? 0.95 : 0.80;
+      reqBody.top_k = 20;
+    }
     const res = await fetch('/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: chatAbort.signal,
-      body: JSON.stringify({
-        model: latestStatus?.model_alias || 'rocmfpx',
-        messages: reqMsgs,
-        stream: true,
-        temperature: Number($('#p-temp').value),
-        max_tokens: Number($('#p-max').value),
-        chat_template_kwargs: { enable_thinking: $('#p-think').checked }
-      })
+      body: JSON.stringify(reqBody)
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const reader = res.body.getReader();
@@ -1900,7 +1934,10 @@ async function sendChat() {
         if (payload === '[DONE]') continue;
         try {
           const obj = JSON.parse(payload);
-          const d = obj.choices && obj.choices[0] && obj.choices[0].delta;
+          if (obj.usage && obj.usage.completion_tokens) usageTok = Number(obj.usage.completion_tokens);
+          const ch0 = obj.choices && obj.choices[0];
+          if (ch0 && ch0.finish_reason) finishReason = String(ch0.finish_reason);
+          const d = ch0 && ch0.delta;
           if (d) {
             if (!tFirst && (d.content || d.reasoning_content)) tFirst = performance.now();
             if (d.reasoning_content) {
@@ -1935,19 +1972,30 @@ async function sendChat() {
         } catch {}
       }
     }
-    if (!fullC && fullR) el.body.innerHTML = '<span class="muted">(Stopped during reasoning)</span>';
+    if (!fullC && fullR) {
+      if (finishReason === 'length') {
+        el.body.innerHTML = `<div style="color:#fcd34d; font-size:12.5px; padding:8px 10px; border-radius:8px; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.28);"><strong>Reached Max Tokens (${maxTokReq}) during reasoning.</strong> Raise Max Tokens, set Reasoning Effort to Low, or toggle Thinking Mode off.</div>`;
+      } else if (finishReason === 'stop') {
+        el.body.innerHTML = `<div style="color:#fcd34d; font-size:12.5px; padding:8px 10px; border-radius:8px; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.28);"><strong>Early stop token emitted during reasoning.</strong> Pure 2-bit quants can occasionally terminate early inside <code>&lt;think&gt;</code>; try Low effort, Presence Penalty 1.2–1.5, or a hybrid quant (e.g. HYBRID-I4-E8).</div>`;
+      } else {
+        el.body.innerHTML = '<span class="muted">(Stopped during reasoning)</span>';
+      }
+    }
   } catch (e) {
     if (e.name !== 'AbortError') {
       el.body.innerHTML = `<span style="color:#fca5a5;">Request error: ${esc(e.message)}</span>`;
       toast('Chat request failed', true);
+    } else if (!fullC && fullR) {
+      el.body.innerHTML = '<span class="muted">(Stopped by user during reasoning)</span>';
     }
   } finally {
     const dtTot = Math.max(0.05, (performance.now() - t0) / 1000);
     const dtGen = Math.max(0.05, (performance.now() - (tFirst || t0)) / 1000);
     const ttft  = tFirst ? ((tFirst - t0) / 1000).toFixed(2) + 's' : '—';
-    const tps   = tokEst > 0 ? (tokEst / dtGen).toFixed(1) : '0.0';
+    const nTok  = usageTok > 0 ? usageTok : tokEst;
+    const tps   = nTok > 0 ? (nTok / dtGen).toFixed(1) : '0.0';
     if (thinkSum) thinkSum.textContent = 'Reasoning trace (click to expand)';
-    el.meta.textContent = `${tps} tok/s · TTFT ${ttft} · ${dtTot.toFixed(2)}s`;
+    el.meta.textContent = `${tps} tok/s · ${nTok} tok · TTFT ${ttft} · ${dtTot.toFixed(2)}s` + (finishReason ? ` · ${finishReason}` : '');
     $('#chat-speed-pill').textContent = `${tps} tok/s`;
     if (fullC) chatHistory.push({ role: 'assistant', content: fullC });
     chatAbort = null;

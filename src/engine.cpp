@@ -1372,31 +1372,43 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     if (use_graph && !(*tried_slots[0])) {
         const bool ready_to_capture = (!compute_all_logits) || (++ranks_[0].graph_verify_hits[n_tokens] >= 2);
         if (ready_to_capture) {
-            for (int r = 0; r < W; ++r) *tried_slots[r] = true;
+            // Avoid spilling a shared GPU into slow GTT system RAM by verifying >= 512 MiB free VRAM before graph capture.
+            bool vram_ok_for_graph = true;
             for (int r = 0; r < W; ++r) {
+                size_t free_b = 0, tot_b = 0;
                 (void) hipSetDevice(ranks_[r].device_id);
-                (void) hipStreamSynchronize(streams[r]);
-            }
-            const hipStreamCaptureMode cap_mode = (W > 1) ? hipStreamCaptureModeRelaxed : hipStreamCaptureModeThreadLocal;
-            bool begin_ok = true;
-            int begun = 0;
-            for (int r = 0; r < W; ++r) {
-                (void) hipSetDevice(ranks_[r].device_id);
-                if (hipStreamBeginCapture(streams[r], cap_mode) == hipSuccess) {
-                    ++begun;
-                } else {
-                    begin_ok = false;
+                if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess && free_b < 512ull * 1024 * 1024) {
+                    vram_ok_for_graph = false;
                     break;
                 }
             }
-            if (begin_ok) {
-                capturing_graph = true;
-            } else {
-                for (int r = 0; r < begun; ++r) {
-                    hipGraph_t tmp_g = nullptr;
+            for (int r = 0; r < W; ++r) *tried_slots[r] = true;
+            if (vram_ok_for_graph) {
+                for (int r = 0; r < W; ++r) {
                     (void) hipSetDevice(ranks_[r].device_id);
-                    (void) hipStreamEndCapture(streams[r], &tmp_g);
-                    if (tmp_g) (void) hipGraphDestroy(tmp_g);
+                    (void) hipStreamSynchronize(streams[r]);
+                }
+                const hipStreamCaptureMode cap_mode = (W > 1) ? hipStreamCaptureModeRelaxed : hipStreamCaptureModeThreadLocal;
+                bool begin_ok = true;
+                int begun = 0;
+                for (int r = 0; r < W; ++r) {
+                    (void) hipSetDevice(ranks_[r].device_id);
+                    if (hipStreamBeginCapture(streams[r], cap_mode) == hipSuccess) {
+                        ++begun;
+                    } else {
+                        begin_ok = false;
+                        break;
+                    }
+                }
+                if (begin_ok) {
+                    capturing_graph = true;
+                } else {
+                    for (int r = 0; r < begun; ++r) {
+                        hipGraph_t tmp_g = nullptr;
+                        (void) hipSetDevice(ranks_[r].device_id);
+                        (void) hipStreamEndCapture(streams[r], &tmp_g);
+                        if (tmp_g) (void) hipGraphDestroy(tmp_g);
+                    }
                 }
             }
         }
@@ -2944,7 +2956,14 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
         const double td_p0 = now_ms();
         DraftProposal prop = spec.propose(history, cur_tok);
         spec.stats_mut().draft_time_ms += (now_ms() - td_p0);
-        const int K = std::min((int) prop.tokens.size(), max_new_tokens - (int) out.generated_ids.size());
+        const bool has_recr = (gguf_.config().ssm_inner_size > 0);
+        const bool zero_replay_ok = (ranks_[0].spec_snap_slots > 1);
+        int K = std::min((int) prop.tokens.size(), max_new_tokens - (int) out.generated_ids.size());
+        // Cap K to spec_snap_slots on recurrent models when zero-replay history slots are active so
+        // every rejected verify step rolls back in O(1) without overwriting pre-step state or spawning extra verify graphs.
+        if (has_recr && zero_replay_ok && K > ranks_[0].spec_snap_slots) {
+            K = ranks_[0].spec_snap_slots;
+        }
         if (K <= 0 || opts_.spec.mode == SpecMode::NONE) {
             history.push_back(cur_tok);
             std::vector<int32_t> nxt;
@@ -2960,8 +2979,6 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
         if (prop.draft_probs.size() > (size_t) K) prop.draft_probs.resize((size_t) K);
 
         // Snapshot GDN recurrent state ONLY if multi-step per-step history isn't available!
-        const bool has_recr = (gguf_.config().ssm_inner_size > 0);
-        const bool zero_replay_ok = (ranks_[0].spec_snap_slots > 1);
         if (has_recr && !zero_replay_ok) snapshot_recurrent_state();
 
         std::vector<int32_t> verify_batch;
@@ -2982,11 +2999,25 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
             history.push_back(vr.accepted_tokens[i]);
         }
 
+        // Inject DFlash2 context from the verified trunk features BEFORE any fallback replay can overwrite d_feats.
+        const bool want_dflash2_sync = has_dflash2() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM;
+        bool dflash2_synced = false;
         if (vr.n_accepted < K) {
             if (has_recr) {
                 if (zero_replay_ok && vr.n_accepted < ranks_[0].spec_snap_slots) {
                     // Instant 0.08ms D2D copy from exact per-step snapshot — ZERO double forward pass!
                     restore_recurrent_state(vr.n_accepted);
+                } else if (zero_replay_ok) {
+                    // Defensive exact tail replay: slot (S-1) holds exact state after verify_batch[0..S-1].
+                    if (want_dflash2_sync) {
+                        if (!dflash2_inject_context(cur_pos_, vr.n_accepted + 1)) return false;
+                        dflash2_synced = true;
+                    }
+                    const int S = ranks_[0].spec_snap_slots;
+                    restore_recurrent_state(S - 1);
+                    std::vector<int32_t> tail_toks(verify_batch.begin() + S, verify_batch.begin() + vr.n_accepted + 1);
+                    std::vector<int32_t> dummy;
+                    if (!tail_toks.empty() && !forward_tokens(tail_toks, cur_pos_ + S, dummy, false)) return false;
                 } else {
                     restore_recurrent_state(-1);
                     std::vector<int32_t> replay_toks;
@@ -2994,6 +3025,7 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
                     for (int i = 0; i < vr.n_accepted; ++i) replay_toks.push_back(vr.accepted_tokens[i]);
                     std::vector<int32_t> dummy;
                     if (!forward_tokens(replay_toks, cur_pos_, dummy, false)) return false;
+                    if (want_dflash2_sync) dflash2_synced = true;
                 }
             }
             if ((int) ple_tok_history_.size() > cur_pos_ + vr.n_accepted + 1) {
@@ -3025,7 +3057,7 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
             (void) hipStreamSynchronize(st0);
             rs0.mtp_kv_pos = cur_pos_ + vr.n_accepted + 1;
         }
-        if (has_dflash2() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+        if (want_dflash2_sync && !dflash2_synced) {
             if (!dflash2_inject_context(cur_pos_, vr.n_accepted + 1)) return false;
         }
 
@@ -3471,7 +3503,12 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         const double td_p0 = now_ms();
         DraftProposal prop = spec.propose(history, cur_tok);
         spec.stats_mut().draft_time_ms += (now_ms() - td_p0);
-        const int K = std::min((int) prop.tokens.size(), max_new_tokens - (int) out.generated_ids.size());
+        const bool has_recr = (gguf_.config().ssm_inner_size > 0);
+        const bool zero_replay_ok = (ranks_[0].spec_snap_slots > 1);
+        int K = std::min((int) prop.tokens.size(), max_new_tokens - (int) out.generated_ids.size());
+        if (has_recr && zero_replay_ok && K > ranks_[0].spec_snap_slots) {
+            K = ranks_[0].spec_snap_slots;
+        }
         if (K <= 0) {
             history.push_back(cur_tok);
             std::vector<int32_t> nxt;
@@ -3487,8 +3524,6 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         if (prop.parent_idx.size() > (size_t) K) prop.parent_idx.resize((size_t) K);
         if (prop.draft_probs.size() > (size_t) K) prop.draft_probs.resize((size_t) K);
 
-        const bool has_recr = (gguf_.config().ssm_inner_size > 0);
-        const bool zero_replay_ok = (ranks_[0].spec_snap_slots > 1);
         if (has_recr && !zero_replay_ok) snapshot_recurrent_state();
 
         std::vector<int32_t> verify_batch;
@@ -3549,10 +3584,22 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
             cached_tokens_.push_back(vr.accepted_tokens[i]);
         }
 
+        const bool want_dflash2_sync = has_dflash2() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM;
+        bool dflash2_synced = false;
         if (vr.n_accepted < K) {
             if (has_recr) {
                 if (zero_replay_ok && vr.n_accepted < ranks_[0].spec_snap_slots) {
                     restore_recurrent_state(vr.n_accepted);
+                } else if (zero_replay_ok) {
+                    if (want_dflash2_sync) {
+                        if (!dflash2_inject_context(cur_pos_, vr.n_accepted + 1)) return false;
+                        dflash2_synced = true;
+                    }
+                    const int S = ranks_[0].spec_snap_slots;
+                    restore_recurrent_state(S - 1);
+                    std::vector<int32_t> tail_toks(verify_batch.begin() + S, verify_batch.begin() + vr.n_accepted + 1);
+                    std::vector<int32_t> dummy;
+                    if (!tail_toks.empty() && !forward_tokens(tail_toks, cur_pos_ + S, dummy, false)) return false;
                 } else {
                     restore_recurrent_state(-1);
                     std::vector<int32_t> replay_toks;
@@ -3560,6 +3607,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
                     for (int i = 0; i < vr.n_accepted; ++i) replay_toks.push_back(vr.accepted_tokens[i]);
                     std::vector<int32_t> dummy;
                     if (!forward_tokens(replay_toks, cur_pos_, dummy, false)) return false;
+                    if (want_dflash2_sync) dflash2_synced = true;
                 }
             }
             if ((int) ple_tok_history_.size() > cur_pos_ + vr.n_accepted + 1) {
@@ -3588,7 +3636,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
             (void) hipStreamSynchronize(st0);
             rs0.mtp_kv_pos = cur_pos_ + vr.n_accepted + 1;
         }
-        if (has_dflash2() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+        if (want_dflash2_sync && !dflash2_synced) {
             if (!dflash2_inject_context(cur_pos_, vr.n_accepted + 1)) return false;
         }
 
