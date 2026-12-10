@@ -1947,9 +1947,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
     timeval tv{ 1, 0 };
     (void) ::setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    std::printf("ROCmFPX OpenAI Server & Web UI listening on http://%s:%d (API: /v1, model='%s', ctx=%d, spec=%d, access=%s)\n",
+    std::printf("ROCmFPX %s listening on http://%s:%d (API: /v1, model='%s', ctx=%d, spec=%d, webui=%s, access=%s)\n",
+                opts.enable_webui ? "OpenAI Server & Alpha Web Dashboard" : "OpenAI API Server (headless)",
                 opts.host.c_str(), opts.port, opts.model_alias.c_str(),
                 engine.max_seq_len(), (int) engine.options().spec.mode,
+                opts.enable_webui ? "ON" : "OFF",
                 opts.allow_public ? "PUBLIC" : "LAN+Tailscale-only");
     std::fflush(stdout);
 
@@ -1995,9 +1997,25 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             return;
         }
 
-        // Embedded Web UI Dashboard (served at GET / without requiring Bearer header)
+        // Embedded Alpha Web Dashboard (served at GET / without requiring Bearer header; disabled via --no-webui)
         if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+            if (!opts.enable_webui) {
+                send_json_response(cfd, 404, "Not Found",
+                                   "{\"error\":{\"message\":\"Web Dashboard is disabled (--no-webui). OpenAI API is available at /v1 and /health.\"}}",
+                                   cors_origin);
+                ::close(cfd);
+                return;
+            }
             send_html_response(cfd, ROCMFPX_WEBUI_HTML);
+            ::close(cfd);
+            return;
+        }
+
+        // Disable all dashboard management endpoints (/api/*) when --no-webui is active
+        if (!opts.enable_webui && req.path.rfind("/api/", 0) == 0) {
+            send_json_response(cfd, 404, "Not Found",
+                               "{\"error\":{\"message\":\"Web Dashboard /api endpoints are disabled (--no-webui).\"}}",
+                               cors_origin);
             ::close(cfd);
             return;
         }

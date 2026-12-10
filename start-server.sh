@@ -21,6 +21,8 @@ KV_TYPE="q8_0"
 BATCH="4096"
 SPEC="mtp-greedy"
 SPEC_EXTRA=(--draft-len 5)
+HOST="127.0.0.1"
+EXTRA_SERVER_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -63,8 +65,12 @@ while [[ $# -gt 0 ]]; do
             BATCH="$2"; shift 2 ;;
         --draft-len)
             SPEC_EXTRA=(--draft-len "$2"); shift 2 ;;
+        --lan)
+            HOST="0.0.0.0"; shift ;;
+        --no-webui|--no-dashboard)
+            EXTRA_SERVER_ARGS+=(--no-webui); shift ;;
         *)
-            echo "Usage: $0 [--q4t|--q3t] [--dual|--single] [--dflash2] [--ctx native|262144|...] [--kv-type q8_0|f16] [--port 8095]" >&2
+            echo "Usage: $0 [--q4t|--q3t] [--dual|--single] [--dflash2] [--lan] [--no-webui] [--ctx native|262144|...] [--kv-type q8_0|f16] [--port 8095]" >&2
             exit 1
             ;;
     esac
@@ -80,6 +86,7 @@ exec "${BIN}" \
     "${SPEC_EXTRA[@]}" \
     --batch "${BATCH}" \
     --server \
-    --host 127.0.0.1 \
+    "${EXTRA_SERVER_ARGS[@]}" \
+    --host "${HOST}" \
     --port "${PORT}" \
     --alias qwen4-35b-a3b-rocmfpx

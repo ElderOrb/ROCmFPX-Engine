@@ -7,6 +7,7 @@
 #   ./start-qwen38.sh --mtp            # Use blk.48 MTP neural drafter (Q4_0_ROCMI4 .safetensors)
 #   ./start-qwen38.sh --none           # Plain autoregressive decode
 #   ./start-qwen38.sh --tp-split 62,38 # Override automatic VRAM-balanced asymmetric TP MoE split
+#   ./start-qwen38.sh --no-webui       # Disable alpha Web Dashboard (headless OpenAI /v1 API only)
 #   ./start-qwen38.sh --lan            # Bind 0.0.0.0 (LAN + Tailscale only by default)
 set -euo pipefail
 
@@ -44,6 +45,7 @@ BATCH="${ROCMFPX_BATCH:-1024}"
 SPEC="hybrid"
 DRAFT_ARGS=(-md "${DFLASH2_DIR}")
 SPEC_EXTRA=(--block-size 8)
+EXTRA_SERVER_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -73,6 +75,8 @@ while [[ $# -gt 0 ]]; do
             shift ;;
         --lan)
             HOST="0.0.0.0"; shift ;;
+        --no-webui|--no-dashboard)
+            EXTRA_SERVER_ARGS+=(--no-webui); shift ;;
         --host)
             HOST="$2"; shift 2 ;;
         --port)
@@ -92,7 +96,7 @@ while [[ $# -gt 0 ]]; do
         --draft-len)
             SPEC_EXTRA=(--draft-len "$2"); shift 2 ;;
         *)
-            echo "Usage: $0 [--hybrid-i4-e8|--q2] [--dflash2|--hybrid|--mtp|--none] [--lan] [--devices 1,0] [--tp-split auto] [--ctx 32768] [--port 8095]" >&2
+            echo "Usage: $0 [--hybrid-i4-e8|--q2] [--dflash2|--hybrid|--mtp|--none] [--lan] [--no-webui] [--devices 1,0] [--tp-split auto] [--ctx 32768] [--port 8095]" >&2
             exit 1 ;;
     esac
 done
@@ -108,6 +112,7 @@ exec "${BIN}" \
     --spec "${SPEC}" \
     "${SPEC_EXTRA[@]}" \
     --server \
+    "${EXTRA_SERVER_ARGS[@]}" \
     --host "${HOST}" \
     --port "${PORT}" \
     --model-dir "${MODEL_DIR}" \

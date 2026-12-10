@@ -14,6 +14,7 @@ struct ServerOptions {
     std::string model_dir;     // local model directory for Web UI browser/uploads/downloads
     std::string quantizer_bin; // path to rocmfpx-quantize binary (auto-detected if empty)
     bool        allow_public = false; // false = enforce localhost / RFC-1918 LAN / Tailscale CGNAT only
+    bool        enable_webui = true;  // false (--no-webui) = headless OpenAI API only, disables dashboard & /api/*
 };
 
 // Blocking OpenAI-compatible HTTP/1.1 + SSE streaming server (handles SIGINT/SIGTERM cleanly).

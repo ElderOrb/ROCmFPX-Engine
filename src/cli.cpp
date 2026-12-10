@@ -144,6 +144,7 @@ void print_usage() {
         "  --port <N>            Server listen port (default 8095)\n"
         "  --alias <name>        Model ID advertised at /v1/models (default qwen4-35b-a3b-rocmfpx)\n"
         "  --api-key <key>       Optional Bearer token required by server\n"
+        "  --no-webui            Disable the embedded alpha Web Dashboard & /api/* routes (headless OpenAI API only)\n"
         "  --allow-public        Allow non-LAN/non-Tailscale public IPs (disabled by default)\n"
         "  --model-dir <path>    Local models folder for Web UI browser, HF downloads & uploads\n"
         "  --quantizer <path>    Path to rocmfpx-quantize binary (auto-detected next to engine)\n"
@@ -230,6 +231,7 @@ int main(int argc, char ** argv) {
         else if (a == "--port" && need(1))            srv_opts.port = std::atoi(argv[++i]);
         else if (a == "--alias" && need(1))           srv_opts.model_alias = argv[++i];
         else if (a == "--api-key" && need(1))         srv_opts.api_key = argv[++i];
+        else if (a == "--no-webui" || a == "--no-dashboard") srv_opts.enable_webui = false;
         else if (a == "--allow-public")               srv_opts.allow_public = true;
         else if (a == "--model-dir" && need(1))       srv_opts.model_dir = argv[++i];
         else if (a == "--quantizer" && need(1))       srv_opts.quantizer_bin = argv[++i];
