@@ -39,7 +39,7 @@ DEVICES="${ROCMFPX_DEVICES:-1,0}"
 TP_SPLIT="${ROCMFPX_TP_SPLIT:-auto}"
 HOST="${ROCMFPX_HOST:-127.0.0.1}"
 PORT="${ROCMFPX_PORT:-8095}"
-CTX="${ROCMFPX_CTX:-65536}"
+CTX="${ROCMFPX_CTX:-81920}"
 KV_TYPE="${ROCMFPX_KV_TYPE:-q8_0}"
 BATCH="${ROCMFPX_BATCH:-1024}"
 SSD_CACHE_MB="${ROCMFPX_SSD_CACHE_MB:-6144}"
@@ -99,7 +99,7 @@ while [[ $# -gt 0 ]]; do
         --draft-len)
             SPEC_EXTRA=(--draft-len "$2"); shift 2 ;;
         *)
-            echo "Usage: $0 [--hybrid-i4-e8|--q2] [--dflash2|--hybrid|--mtp|--none] [--lan] [--no-webui] [--devices 1,0] [--tp-split auto] [--ctx 65536] [--ssd-cache-mb 6144] [--port 8095]" >&2
+            echo "Usage: $0 [--hybrid-i4-e8|--q2] [--dflash2|--hybrid|--mtp|--none] [--lan] [--no-webui] [--devices 1,0] [--tp-split auto] [--ctx 81920] [--ssd-cache-mb 6144] [--port 8095]" >&2
             exit 1 ;;
     esac
 done
