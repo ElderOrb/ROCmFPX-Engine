@@ -28,6 +28,7 @@ struct MemoryPolicy {
     bool             ssd_direct_io    = false;  // Optional O_DIRECT reads for SSD cache
     bool             keep_ple_on_ssd  = true;   // Keep huge per_layer_token_embd on SSD LRU cache
     bool             force_uma        = false;  // Force Unified-Memory APU zero-copy mode (Strix Halo/Gorgon)
+    std::vector<float> tp_split;                // Optional asymmetric TP MoE split ratios (empty = auto-balance)
 };
 
 struct MemoryStats {
@@ -41,7 +42,16 @@ struct MemoryStats {
     bool        gpu_is_uma[8]    = {};
     std::string gpu_arch[8];
     std::string gpu_name[8];
+    std::string tp_moe_split_desc;
 };
+
+// Compute per-layer aligned [off, len] slices of n_ff_exp across W ranks matching target_weights.
+void compute_moe_tp_splits(int n_layers,
+                           int64_t n_ff_exp,
+                           int64_t align_ff,
+                           const std::vector<double> & target_weights,
+                           std::vector<std::vector<int64_t>> & out_off,
+                           std::vector<std::vector<int64_t>> & out_len);
 
 // Pinned-RAM LRU cache backed by NVMe SSD pread() for giant sparse tables (PLE / cold experts).
 class SsdRowCache {
@@ -110,6 +120,7 @@ public:
 
     // Load a tensor from GGUF onto VRAM (optionally preswizzled), Pinned Host RAM, or SSD cache.
     // For Tensor Parallelism, shard_dim = 0 (split K), 1 (split M/rows), or -1 (replicated).
+    // Optional custom_off/custom_len override symmetric world_size slicing along shard_dim (asymmetric TP).
     bool load_tensor(const GgufFile & file,
                      const GgufTensorInfo & ti,
                      int shard_dim,
@@ -117,7 +128,9 @@ public:
                      int world_size,
                      bool allow_preswizzle,
                      bool force_host_ram,
-                     DeviceTensor & out);
+                     DeviceTensor & out,
+                     int64_t custom_off = -1,
+                     int64_t custom_len = -1);
 
     // Load a tensor gathering arbitrary contiguous [start, count) ranges along dim 0 or dim 1
     // (enables exact modulo-grouped GDN head sharding across TP ranks with Hadamard support!).

@@ -99,6 +99,17 @@ std::vector<int> parse_devices(const std::string & s) {
     return out;
 }
 
+std::vector<float> parse_floats(const std::string & s) {
+    std::vector<float> out;
+    if (s == "auto" || s.empty()) return out;
+    std::stringstream ss(s);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (!tok.empty()) out.push_back((float) std::atof(tok.c_str()));
+    }
+    return out;
+}
+
 void print_usage() {
     std::printf(
         "rocmfpx-engine - Dedicated AMD ROCmFPX/ROCmTrellis Inference Engine\n"
@@ -109,6 +120,7 @@ void print_usage() {
         "  -md <path>            Optional draft GGUF model (MTP/DFlash/DFlash2)\n"
         "  --devices <0|1|0,1>   AMD GPU indices (0, 1, or 0,1 for dual-GPU RCCL TP)\n"
         "  --parallel <tp|pp>    Multi-GPU mode: tp (RCCL Tensor Parallel, default) or pp\n"
+        "  --tp-split <r0,r1|auto> Asymmetric TP MoE split ratio (default auto on uneven VRAM)\n"
         "  --no-preswizzle       Disable load-time AMD Tile-16 weight preswizzling\n"
         "  --uma                 Enable Unified-Memory APU mode (auto-detected on Strix/Halo/Gorgon)\n"
         "  --ram-offload-mb <N>  Pinned host RAM offload budget in MiB (hybrid tier-1)\n"
@@ -171,6 +183,7 @@ int main(int argc, char ** argv) {
             opts.mem.parallel_mode = (pm == "pp") ? rocmfpx::ParallelMode::LAYER_PARALLEL
                                                   : rocmfpx::ParallelMode::TENSOR_PARALLEL;
         }
+        else if (a == "--tp-split" && need(1))        opts.mem.tp_split = parse_floats(argv[++i]);
         else if (a == "--no-preswizzle")              opts.mem.preswizzle_amd = false;
         else if (a == "--uma")                        opts.mem.force_uma = true;
         else if (a == "--verbose" || a == "-v")       opts.verbose = true;
@@ -281,13 +294,15 @@ int main(int argc, char ** argv) {
     std::printf("ROCmFPX Engine Loaded: arch=%s name='%s' layers=%u embd=%u heads=%u/%u experts=%u/%u hadamard=%u\n",
                 cfg.architecture.c_str(), cfg.name.c_str(), cfg.n_layer, cfg.n_embd,
                 cfg.n_head, cfg.n_head_kv, cfg.n_expert, cfg.n_expert_used, cfg.hadamard_block_size);
-    std::printf("GPUs=%zu (%s%s%s, RCCL=%s, P2P=%s, Preswizzled=%zu tensors, Draft=%s, KV=%s, ctx=%d/%u) | Tier1 HostRAM=%.1f MiB | Tier2 SSD=%.1f MiB\n",
+    std::printf("GPUs=%zu (%s%s%s, RCCL=%s, P2P=%s%s%s, Preswizzled=%zu tensors, Draft=%s, KV=%s, ctx=%d/%u) | Tier1 HostRAM=%.1f MiB | Tier2 SSD=%.1f MiB\n",
                 opts.mem.device_ids.size(),
                 ms.gpu_arch[0].empty() ? "unknown" : ms.gpu_arch[0].c_str(),
                 ms.gpu_is_uma[0] ? " UMA" : "",
                 ms.gpu_name[0].empty() ? "" : (" " + ms.gpu_name[0]).c_str(),
                 engine.comm().is_distributed() ? "ON" : "OFF",
                 engine.comm().p2p_enabled() ? "ON" : "OFF",
+                ms.tp_moe_split_desc.empty() ? "" : ", TP-MoE=",
+                ms.tp_moe_split_desc.c_str(),
                 ms.preswizzled_tensors,
                 engine.has_dflash2() ? "DFlash2" : (engine.has_mtp() ? "MTP" : "OFF"),
                 engine.options().kv_type == rocmfpx::KvCacheType::Q8_0 ? "Q8_0" : "F16",

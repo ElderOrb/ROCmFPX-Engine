@@ -160,14 +160,27 @@ bool InferenceEngine::load(const EngineOptions & opts) {
     const int W = comm_.world_size();
     const bool use_tp = (W > 1 && opts_.mem.parallel_mode == ParallelMode::TENSOR_PARALLEL);
 
+    // Determine MoE alignment + per-layer asymmetric TP split plan (auto-balances uneven VRAM or honors --tp-split).
+    int64_t moe_align_ff = std::max<int64_t>(16, (int64_t) cfg.hadamard_block_size);
+    for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+        if (const auto * dti = gguf_.find_tensor("blk." + std::to_string(il) + ".ffn_down_exps.weight")) {
+            const int64_t be = (int64_t) get_type_traits(dti->type).block_elems;
+            if (be > moe_align_ff) moe_align_ff = be;
+            break;
+        }
+    }
+    if (cfg.n_ff_exp >= (uint32_t) (64 * W) && (cfg.n_ff_exp % 64 == 0) && moe_align_ff < 64) {
+        moe_align_ff = 64; // Preserve RDNA4 INT8-WMMA prefill alignment (d_ff_exp % 64 == 0)
+    }
+
     // Check TP divisibility cleanly across arbitrary architectures (Full-Attn, GDN, Dense+MoE, Shexp, LM Head!).
     bool tp_attn_ok  = use_tp && (cfg.n_head % W == 0) && (cfg.n_head_kv % W == 0);
     bool tp_dense_ok = (cfg.n_ff == 0) ||
                        ((cfg.n_ff % W == 0) &&
                         (cfg.hadamard_block_size == 0 || ((cfg.n_ff / W) % cfg.hadamard_block_size == 0)));
     bool tp_moe_ok   = (cfg.n_ff_exp == 0) ||
-                       ((cfg.n_ff_exp % W == 0) &&
-                        (cfg.hadamard_block_size == 0 || ((cfg.n_ff_exp / W) % cfg.hadamard_block_size == 0)));
+                       ((cfg.n_ff_exp % (uint32_t) moe_align_ff == 0) &&
+                        ((int64_t) cfg.n_ff_exp / moe_align_ff >= W));
     bool tp_ffn_ok   = use_tp && (cfg.n_ff > 0 || cfg.n_ff_exp > 0) && tp_dense_ok && tp_moe_ok;
     bool tp_gdn_ok  = use_tp && cfg.ssm_inner_size > 0 && cfg.ssm_group_count > 0 && cfg.ssm_dt_rank > 0 &&
                       (cfg.ssm_group_count % W == 0) && (cfg.ssm_dt_rank % cfg.ssm_group_count == 0) &&
@@ -177,6 +190,155 @@ bool InferenceEngine::load(const EngineOptions & opts) {
     bool tp_shexp_ok = tp_ffn_ok && cfg.n_ff_shexp > 0 && (cfg.n_ff_shexp % W == 0) &&
                        (cfg.hadamard_block_size == 0 || ((cfg.n_ff_shexp / W) % cfg.hadamard_block_size == 0));
     bool tp_lm_ok    = use_tp && !cfg.tied_embeddings && (cfg.n_vocab % (16 * W) == 0);
+
+    std::vector<std::vector<int64_t>> moe_tp_off;
+    std::vector<std::vector<int64_t>> moe_tp_len;
+    std::vector<int64_t> max_ff_exp_rank((size_t) W, (int64_t) cfg.n_ff_exp);
+    if (tp_ffn_ok && cfg.n_ff_exp > 0 && W > 1) {
+        std::vector<double> tp_weights((size_t) W, 1.0 / (double) W);
+        bool explicit_split = false;
+        if (opts_.mem.tp_split.size() == (size_t) W) {
+            double s = 0.0;
+            for (float v : opts_.mem.tp_split) if (v > 0.0f) s += (double) v;
+            if (s > 0.0) {
+                for (int r = 0; r < W; ++r) {
+                    tp_weights[(size_t) r] = std::max(0.0, (double) opts_.mem.tp_split[(size_t) r]) / s;
+                }
+                explicit_split = true;
+            }
+        }
+        if (!explicit_split) {
+            // Auto-balance MoE expert weights across GPUs when free VRAM is uneven or 50/50 would crowd any rank.
+            std::vector<double> free_b((size_t) W, 0.0);
+            double min_free = 1e30, max_free = 0.0;
+            bool mem_ok = true;
+            for (int r = 0; r < W; ++r) {
+                size_t fb = 0, tb = 0;
+                if (hipSetDevice(comm_.device_id(r)) == hipSuccess && hipMemGetInfo(&fb, &tb) == hipSuccess) {
+                    free_b[(size_t) r] = (double) fb;
+                    min_free = std::min(min_free, (double) fb);
+                    max_free = std::max(max_free, (double) fb);
+                } else {
+                    mem_ok = false;
+                }
+            }
+            if (mem_ok && min_free > 0.0) {
+                double total_moe_b = 0.0;
+                double non_moe_per_rank_b = 0.0;
+                for (const auto & ti : gguf_.tensors()) {
+                    const std::string & nm = ti.name;
+                    if (nm.find("per_layer_token_embd") != std::string::npos ||
+                        nm.find("indexer") != std::string::npos) continue;
+                    if (nm.find("ffn_gate_exps.weight") != std::string::npos ||
+                        nm.find("ffn_up_exps.weight")   != std::string::npos ||
+                        nm.find("ffn_down_exps.weight") != std::string::npos) {
+                        total_moe_b += (double) ti.nbytes;
+                    } else if ((tp_attn_ok && (nm.find("attn_q.weight") != std::string::npos ||
+                                               nm.find("attn_k.weight") != std::string::npos ||
+                                               nm.find("attn_v.weight") != std::string::npos ||
+                                               nm.find("attn_output.weight") != std::string::npos ||
+                                               nm.find("attn_gate.weight") != std::string::npos)) ||
+                               (tp_gdn_ok && (nm.find("attn_qkv") != std::string::npos ||
+                                              nm.find("ssm_out.weight") != std::string::npos ||
+                                              nm.find("ssm_beta_alpha") != std::string::npos)) ||
+                               (tp_shexp_ok && nm.find("_shexp.weight") != std::string::npos) ||
+                               (tp_lm_ok && nm == "output.weight")) {
+                        non_moe_per_rank_b += (double) ti.nbytes / (double) W;
+                    } else {
+                        non_moe_per_rank_b += (double) ti.nbytes;
+                    }
+                }
+                int n_full_l = 0, n_recr_l = 0;
+                for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+                    if (il < cfg.is_recurrent.size() && cfg.is_recurrent[il] != 0) ++n_recr_l;
+                    else ++n_full_l;
+                }
+                const double kv_bpe = (opts_.kv_type == KvCacheType::Q8_0) ? 1.0625 : 2.0;
+                const double kv_per_rank_b = 2.0 * (double) n_full_l *
+                    (double) (tp_attn_ok ? cfg.n_head_kv / W : cfg.n_head_kv) *
+                    (double) opts_.max_seq_len * (double) cfg.head_dim_k * kv_bpe;
+                const bool want_ns = (opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) ||
+                                     has_draft_gguf_ || cfg.n_layer_nextn > 0;
+                const double ssm_slot_b = (double) n_recr_l *
+                    (double) (tp_gdn_ok ? cfg.ssm_dt_rank / W : cfg.ssm_dt_rank) *
+                    (double) cfg.ssm_state_size * (double) cfg.ssm_state_size * 4.0;
+                const double snap_mult = want_ns ? (double) std::max(2, std::min(8, opts_.spec.block_size)) : 1.0;
+                const double act_b = (opts_.max_batch_tokens >= 4096) ? (700.0 * 1048576.0) : (400.0 * 1048576.0);
+                const double base_fixed_b = non_moe_per_rank_b + kv_per_rank_b + ssm_slot_b * snap_mult + act_b;
+                const double r0_extra_b   = want_ns ? (950.0 * 1048576.0) : 0.0;
+
+                std::vector<double> headroom((size_t) W, 0.0);
+                double sum_hr = 0.0;
+                double min_sym_rem = 1e30;
+                for (int r = 0; r < W; ++r) {
+                    const double fixed_r = base_fixed_b + (r == 0 ? r0_extra_b : 0.0);
+                    headroom[(size_t) r] = std::max(256.0 * 1048576.0, free_b[(size_t) r] - fixed_r);
+                    sum_hr += headroom[(size_t) r];
+                    min_sym_rem = std::min(min_sym_rem, headroom[(size_t) r] - total_moe_b / (double) W);
+                }
+                const bool uneven_vram = (max_free > min_free * 1.15);
+                const bool tight_sym   = (total_moe_b > 0.0 && min_sym_rem < 1536.0 * 1048576.0 &&
+                                          sum_hr > total_moe_b + (double) W * 256.0 * 1048576.0);
+                if ((uneven_vram || tight_sym) && total_moe_b > 0.0) {
+                    const double min_frac = (double) moe_align_ff / (double) cfg.n_ff_exp;
+                    const double max_frac = 1.0 - (double) (W - 1) * min_frac;
+                    double wsum = 0.0;
+                    if (sum_hr > total_moe_b) {
+                        const double surplus = (sum_hr - total_moe_b) / (double) W;
+                        for (int r = 0; r < W; ++r) {
+                            const double f = (headroom[(size_t) r] - surplus) / total_moe_b;
+                            tp_weights[(size_t) r] = std::max(min_frac, std::min(max_frac, f));
+                            wsum += tp_weights[(size_t) r];
+                        }
+                    } else {
+                        for (int r = 0; r < W; ++r) {
+                            const double f = headroom[(size_t) r] / sum_hr;
+                            tp_weights[(size_t) r] = std::max(min_frac, std::min(max_frac, f));
+                            wsum += tp_weights[(size_t) r];
+                        }
+                    }
+                    if (wsum > 0.0) {
+                        for (int r = 0; r < W; ++r) tp_weights[(size_t) r] /= wsum;
+                    }
+                }
+            }
+        }
+
+        compute_moe_tp_splits((int) cfg.n_layer, (int64_t) cfg.n_ff_exp, moe_align_ff,
+                              tp_weights, moe_tp_off, moe_tp_len);
+        std::vector<int64_t> sum_len((size_t) W, 0);
+        int64_t total_len_all = 0;
+        for (int r = 0; r < W; ++r) max_ff_exp_rank[(size_t) r] = 0;
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            if (!gguf_.find_tensor("blk." + std::to_string(il) + ".ffn_gate_exps.weight")) continue;
+            for (int r = 0; r < W; ++r) {
+                const int64_t l = moe_tp_len[(size_t) il][(size_t) r];
+                if (l > max_ff_exp_rank[(size_t) r]) max_ff_exp_rank[(size_t) r] = l;
+                sum_len[(size_t) r] += l;
+                total_len_all += l;
+            }
+        }
+        for (int r = 0; r < W; ++r) {
+            if (max_ff_exp_rank[(size_t) r] == 0) max_ff_exp_rank[(size_t) r] = (int64_t) cfg.n_ff_exp / W;
+        }
+        bool is_asym = false;
+        if (total_len_all > 0) {
+            for (int r = 0; r < W; ++r) {
+                const double pct = 100.0 * (double) sum_len[(size_t) r] / (double) total_len_all;
+                if (std::abs(pct - 100.0 / (double) W) > 0.5) is_asym = true;
+            }
+        }
+        if (is_asym && total_len_all > 0) {
+            std::string desc;
+            for (int r = 0; r < W; ++r) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%s%.1f%%", r > 0 ? "/" : "",
+                              100.0 * (double) sum_len[(size_t) r] / (double) total_len_all);
+                desc += buf;
+            }
+            mem_.stats_mut().tp_moe_split_desc = desc;
+        }
+    }
 
     // Optional NVMe SSD LRU row cache for giant per_layer_token_embd.weight.
     if (const auto * ple_ti = gguf_.find_tensor("per_layer_token_embd.weight")) {
@@ -237,10 +399,11 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             }
         }
 
-        auto load_req = [&](const std::string & name, DeviceTensor & dst, int shard_dim, bool swiz, bool force_ram = false) -> bool {
+        auto load_req = [&](const std::string & name, DeviceTensor & dst, int shard_dim, bool swiz, bool force_ram = false,
+                            int64_t custom_off = -1, int64_t custom_len = -1) -> bool {
             const auto * ti = gguf_.find_tensor(name);
             if (!ti) return false;
-            return mem_.load_tensor(gguf_, *ti, shard_dim, r, use_tp ? W : 1, swiz, force_ram, dst);
+            return mem_.load_tensor(gguf_, *ti, shard_dim, r, use_tp ? W : 1, swiz, force_ram, dst, custom_off, custom_len);
         };
         auto load_opt = [&](const std::string & name, DeviceTensor & dst, int shard_dim, bool swiz, bool force_ram = false) -> bool {
             const auto * ti = gguf_.find_tensor(name);
@@ -437,10 +600,12 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 const int sd_row    = tp_ffn_ok ? 0 : -1;
                 const int sd_sh_col = tp_shexp_ok ? 1 : -1;
                 const int sd_sh_row = tp_shexp_ok ? 0 : -1;
+                const int64_t m_off = (tp_ffn_ok && il < moe_tp_off.size()) ? moe_tp_off[(size_t) il][(size_t) r] : -1;
+                const int64_t m_len = (tp_ffn_ok && il < moe_tp_len.size()) ? moe_tp_len[(size_t) il][(size_t) r] : -1;
                 if (!load_req(p + "ffn_gate_inp.weight", lw.w_router, -1, false)) return false;
-                if (!load_req(p + "ffn_gate_exps.weight", lw.w_gate_exps, sd_col, true)) return false;
-                if (!load_req(p + "ffn_up_exps.weight",   lw.w_up_exps,   sd_col, true)) return false;
-                if (!load_req(p + "ffn_down_exps.weight", lw.w_down_exps, sd_row, true)) return false;
+                if (!load_req(p + "ffn_gate_exps.weight", lw.w_gate_exps, sd_col, true, false, m_off, m_len)) return false;
+                if (!load_req(p + "ffn_up_exps.weight",   lw.w_up_exps,   sd_col, true, false, m_off, m_len)) return false;
+                if (!load_req(p + "ffn_down_exps.weight", lw.w_down_exps, sd_row, true, false, m_off, m_len)) return false;
                 (void) load_opt(p + "ffn_gate_shexp.weight", lw.w_gate_shexp, sd_sh_col, true);
                 (void) load_opt(p + "ffn_up_shexp.weight",   lw.w_up_shexp,   sd_sh_col, true);
                 (void) load_opt(p + "ffn_down_shexp.weight", lw.w_down_shexp, sd_sh_row, true);
@@ -486,7 +651,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         const size_t max_act_dim = std::max<size_t>({
             (size_t) cfg.n_embd * cfg.hc_count,
             (size_t) rs.n_ff_local,
-            (size_t) cfg.n_expert_used * (size_t) (tp_ffn_ok ? cfg.n_ff_exp / W : cfg.n_ff_exp),
+            (size_t) cfg.n_expert_used * (size_t) (tp_ffn_ok ? max_ff_exp_rank[(size_t) r] : (int64_t) cfg.n_ff_exp),
             (size_t) rs.n_head_local * cfg.head_dim_k * 2,
             alloc_ssm_inner * 2 + 2 * alloc_ssm_groups * cfg.ssm_state_size
         });
@@ -497,7 +662,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         if (cfg.n_expert > 0) {
             const bool r0_unsharded_mtp = (r == 0 && (cfg.n_layer_nextn > 0 ||
                                            (has_draft_gguf_ && !draft_gguf_.config().dflash2.enabled)));
-            const int d_ff_e = (tp_ffn_ok && !r0_unsharded_mtp) ? (int) (cfg.n_ff_exp / W) : (int) cfg.n_ff_exp;
+            const int d_ff_e = (tp_ffn_ok && !r0_unsharded_mtp) ? (int) max_ff_exp_rank[(size_t) r] : (int) cfg.n_ff_exp;
             if (!rs.kctx.init_moe(opts_.max_batch_tokens, (int) cfg.n_expert, (int) cfg.n_expert_used,
                                   (int) cfg.n_embd, d_ff_e)) {
                 return false;
@@ -620,7 +785,9 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 if (d_qhead) {
                     hipStream_t st0 = mem_.compute_stream(0);
                     const size_t rb_src = row_nbytes(full_lm_ti->type, K_h);
-                    const int64_t chunk_r = 16384;
+                    const int64_t max_chunk_r = std::max<int64_t>(
+                        16, ((int64_t) (rs.kctx.bf16_weight_elems / (size_t) std::max<int64_t>(1, K_h))) & ~15ll);
+                    const int64_t chunk_r = std::min<int64_t>(8192, max_chunk_r);
                     void * d_tmp_src = nullptr;
                     if (rs.tp_lm_sharded) {
                         (void) hipMalloc(&d_tmp_src, (size_t) chunk_r * rb_src);

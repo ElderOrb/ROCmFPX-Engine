@@ -199,9 +199,25 @@ All `ROCmFPX-Engine` runs used `--devices 1,0 --ctx 8192 --batch 1024 --kv-type 
 | **Raw `.gguf`** *(CPU preswizzle on load)* | — | `47.22 s` | baseline |
 
 ### 8C. Quality & Self-Test Verification
-- **WikiText-2 Perplexity (`--ppl wiki.test.raw --chunks 32`, 8,192 scored tokens, multi-GPU TP exact FP64 cross-entropy)**: **`11.1498 ± 0.3506`** in `28.9 s` (`Qwen3.8-Flash-Next-Q2_0_ROCME8.safetensors`, pure 2.25-bit `Q2_0_ROCME8` weights).
+- **WikiText-2 Perplexity (`--ppl wiki.test.raw --chunks 32`, 8,192 scored tokens, multi-GPU TP exact FP64 cross-entropy)**:
+  - **`Qwen3.8-Flash-Next-HYBRID-I4-E8.safetensors`** (100% ROCmFPX mixed precision: `Q6_0_ROCMFPX` attn/ssm/hc_attn/embd/out + `Q4_0_ROCMI4` `ffn_down_exps`/shared experts/`hc_ffn` + `Q2_0_ROCME8` `ffn_gate/up_exps`): **`2.5958 ± 0.0553`** in `28.1 s` (**4.3× lower PPL** than pure 2.25-bit `Q2_0_ROCME8`, completely eliminating mid-`<think>` looping!).
+  - **`Qwen3.8-Flash-Next-Q2_0_ROCME8.safetensors`** (pure 2.25-bit `Q2_0_ROCME8`): `11.1498 ± 0.3506` in `28.9 s`.
 - **BF16 KLD Note**: Exact BF16 KL-divergence vs the `330 GiB` 8-shard BF16 reference (`235 GiB` non-PLE weights > `125 GiB` host RAM) has not been measured yet.
-- **8-Test GPU Suite (`test-rocmfpx-engine`)**: `ALL PASS` (`[TEST 1]` `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA, `[TEST 8]` DFlash2 `HC_mean=0.00e+00`, `DynConv=9.54e-07`, `NonCausalAttn=1.50e-07`, `Top16(7x248320)=EXACT`).
+- **9-Test GPU Suite (`test-rocmfpx-engine`)**: `ALL PASS` (`[TEST 1]` `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA, `[TEST 4]` Dual-GPU RCCL `33.61 GB/s`, `[TEST 8]` DFlash2 `HC_mean=0.00e+00`, `DynConv=9.54e-07`, `NonCausalAttn=1.50e-07`, `Top16(7x248320)=EXACT`, `[TEST 9]` Asymmetric TP MoE split + bit-exact `AMD_TILE16_SWIZ` dim-0 & dim-1 slicing).
+
+### 8D. `Qwen3.8-Flash-Next-HYBRID-I4-E8.safetensors` (`94.00 GiB` Disk / `44.82 GiB` Active GPU, Asymmetric 2× R9700 TP)
+
+With automatic **Asymmetric TP MoE Sharding** (`--tp-split auto`, 64-aligned per-layer Bresenham splits placing `~60.2%–61.5%` of MoE experts on `GPU[1]` and `~38.5%–39.8%` on `GPU[0]`), the full `44.82 GiB` `HYBRID-I4-E8` active weight footprint stays **100% VRAM-resident on dual R9700** (`10.6–20.6 MiB` Host RAM, zero GTT spill) alongside `~11 GiB` of host desktop VRAM on `GPU[0]` (where `llama.cpp` RCCL TP OOMs and falls back to layer-parallel):
+
+| Workload / Mode (`HYBRID-I4-E8`, `Q8_0` KV) | `ROCmFPX-Engine` (2-Rep Median / Peak) | `llama.cpp` ROCmFPX (`-sm layer`; TP OOMs) | Speedup vs `llama.cpp` | TP-MoE Split / VRAM (`GPU[1]` / `GPU[0]`) |
+|---|---:|---:|---:|---:|
+| **Pre-Swizzled `.safetensors` Repack** (`94.00 GiB`) | **`1,178 MB/s`** (`81.72 s`), **`18.5 s`** Dual-TP load | — | — | `1,282` pre-swizzled tensors |
+| **Prefill `PP512`** (`--batch 2048`) | **`3,071.34 tok/s`** *(166.70 ms TTFT)* | `1,232.3 tok/s` | **`2.49×`** | `61.5/38.5` (`29.40 / 19.59 GiB`) |
+| **Prefill `PP2048`** (`--batch 2048`) | **`3,021.01 tok/s`** *(677.92 ms TTFT)* | `2,017.2 tok/s` | **`1.50×`** | `61.5/38.5` (`29.40 / 19.59 GiB`) |
+| **Prefill `PP8192`** (`--batch 2048`) | **`1,515.56 tok/s`** *(5,405.3 ms TTFT)* | — | — | `61.5/38.5` (`29.40 / 19.59 GiB`) |
+| **Plain Decode (`--spec none`, `TG128`)** | **`54.76` / `55.12 tok/s`** | `43.63 tok/s` (`44.53` Q8 KV) | **`1.25×`** | `61.5/38.5` (`29.40 / 19.59 GiB`) |
+| **Real DFlash2 (`B=8`) + N-gram (`--spec hybrid`, full `<think>` + code, `ctx=32768`)** | **`74.28` / `74.58 tok/s`** (`mean_len=4.22`, 921 tok clean EOS) | `68.43 tok/s` (`mtp-Q8`, `mean_len=3.02`) | **`1.09×`** | `60.2/39.8` (`30.52 / 20.25 GiB`) |
+| **WikiText-2 PPL (`32 chunks`, 8,192 tok)** | **`2.5958 ± 0.0553`** (`28.1 s`) | — | — | `61.5/38.5` (`28.88 / 19.15 GiB`) |
 
 
 

@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -715,6 +716,102 @@ void MemoryManager::unswizzle_tile16(const uint8_t * src, uint8_t * dst,
     std::memcpy(dst, src, (size_t) n_rows * row_bytes);
 }
 
+void compute_moe_tp_splits(int n_layers,
+                           int64_t n_ff_exp,
+                           int64_t align_ff,
+                           const std::vector<double> & target_weights,
+                           std::vector<std::vector<int64_t>> & out_off,
+                           std::vector<std::vector<int64_t>> & out_len) {
+    const int W = (int) target_weights.size();
+    out_off.assign((size_t) std::max(0, n_layers), std::vector<int64_t>((size_t) std::max(0, W), 0));
+    out_len.assign((size_t) std::max(0, n_layers), std::vector<int64_t>((size_t) std::max(0, W), 0));
+    if (n_layers <= 0 || W <= 0 || n_ff_exp <= 0 || align_ff <= 0) return;
+
+    const int64_t n_chunks = n_ff_exp / align_ff;
+    if (n_chunks < W || (n_ff_exp % align_ff) != 0) {
+        for (int il = 0; il < n_layers; ++il) {
+            for (int r = 0; r < W; ++r) {
+                out_off[(size_t) il][(size_t) r] = 0;
+                out_len[(size_t) il][(size_t) r] = n_ff_exp;
+            }
+        }
+        return;
+    }
+
+    std::vector<double> w((size_t) W, 1.0 / (double) W);
+    double wsum = 0.0;
+    for (int r = 0; r < W; ++r) {
+        if (target_weights[(size_t) r] > 0.0) wsum += target_weights[(size_t) r];
+    }
+    if (wsum > 0.0) {
+        for (int r = 0; r < W; ++r) {
+            w[(size_t) r] = std::max(0.0, target_weights[(size_t) r]) / wsum;
+        }
+    }
+
+    bool is_uniform = (W == 1) || ((n_chunks % W) == 0);
+    if (is_uniform && W > 1) {
+        for (int r = 0; r < W; ++r) {
+            if (std::abs(w[(size_t) r] - 1.0 / (double) W) > 1e-4) {
+                is_uniform = false;
+                break;
+            }
+        }
+    }
+    if (is_uniform) {
+        const int64_t per = (n_chunks / W) * align_ff;
+        for (int il = 0; il < n_layers; ++il) {
+            for (int r = 0; r < W; ++r) {
+                out_off[(size_t) il][(size_t) r] = (int64_t) r * per;
+                out_len[(size_t) il][(size_t) r] = per;
+            }
+        }
+        return;
+    }
+
+    std::vector<int64_t> cum((size_t) W, 0);
+    std::vector<int64_t> c((size_t) W, 1);
+    std::vector<double>  tgt((size_t) W, 0.0);
+    for (int il = 0; il < n_layers; ++il) {
+        int64_t csum = 0;
+        for (int r = 0; r < W; ++r) {
+            tgt[(size_t) r] = (double) (il + 1) * (double) n_chunks * w[(size_t) r];
+            const double want = tgt[(size_t) r] - (double) cum[(size_t) r];
+            c[(size_t) r] = std::max<int64_t>(1, (int64_t) std::llround(want));
+            csum += c[(size_t) r];
+        }
+        while (csum > n_chunks) {
+            int best = -1;
+            double best_err = -1e30;
+            for (int r = 0; r < W; ++r) {
+                if (c[(size_t) r] <= 1) continue;
+                const double err = (double) (cum[(size_t) r] + c[(size_t) r]) - tgt[(size_t) r];
+                if (err > best_err) { best_err = err; best = r; }
+            }
+            if (best < 0) break;
+            --c[(size_t) best];
+            --csum;
+        }
+        while (csum < n_chunks) {
+            int best = 0;
+            double best_err = -1e30;
+            for (int r = 0; r < W; ++r) {
+                const double err = tgt[(size_t) r] - (double) (cum[(size_t) r] + c[(size_t) r]);
+                if (err > best_err) { best_err = err; best = r; }
+            }
+            ++c[(size_t) best];
+            ++csum;
+        }
+        int64_t off_ch = 0;
+        for (int r = 0; r < W; ++r) {
+            out_off[(size_t) il][(size_t) r] = off_ch * align_ff;
+            out_len[(size_t) il][(size_t) r] = c[(size_t) r] * align_ff;
+            off_ch += c[(size_t) r];
+            cum[(size_t) r] += c[(size_t) r];
+        }
+    }
+}
+
 bool MemoryManager::load_tensor(const GgufFile & file,
                                 const GgufTensorInfo & ti,
                                 int shard_dim,
@@ -722,7 +819,9 @@ bool MemoryManager::load_tensor(const GgufFile & file,
                                 int world_size,
                                 bool allow_preswizzle,
                                 bool force_host_ram,
-                                DeviceTensor & out) {
+                                DeviceTensor & out,
+                                int64_t custom_off,
+                                int64_t custom_len) {
     out = DeviceTensor{};
     out.type         = ti.type;
     out.device_id    = policy_.device_ids[rank];
@@ -734,16 +833,22 @@ bool MemoryManager::load_tensor(const GgufFile & file,
     for (int d = 0; d < 4; ++d) out.ne[d] = ti.ne[d];
 
     const auto tr = get_type_traits(ti.type);
+    const bool has_custom = (world_size > 1 && custom_off >= 0 && custom_len > 0 &&
+                             (shard_dim == 0 || shard_dim == 1));
 
-    // Attach exact per-tensor Hadamard-256 sign vector (with exact TP K-slice if shard_dim == 0).
+    // Attach exact per-tensor Hadamard-256 sign vector (with exact symmetric or custom TP K-slice if shard_dim == 0).
     if (out.has_hadamard) {
         const auto & signs_map = file.config().hadamard_signs;
         auto sit = signs_map.find((uint32_t) ti.ne[0]);
         if (sit != signs_map.end()) {
-            const bool k_sharded = (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2 &&
-                                    ((ti.ne[0] / tr.block_elems) % world_size == 0));
-            const size_t s_len = k_sharded ? (size_t) (ti.ne[0] / world_size) : (size_t) ti.ne[0];
-            const size_t s_off = k_sharded ? (size_t) rank * s_len : 0;
+            const bool k_custom  = (has_custom && shard_dim == 0 && ti.n_dims >= 2 &&
+                                    custom_off + custom_len <= ti.ne[0]);
+            const bool k_sharded = k_custom || (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2 &&
+                                                ((ti.ne[0] / tr.block_elems) % world_size == 0));
+            const size_t s_len = k_custom ? (size_t) custom_len
+                                          : (k_sharded ? (size_t) (ti.ne[0] / world_size) : (size_t) ti.ne[0]);
+            const size_t s_off = k_custom ? (size_t) custom_off
+                                          : (k_sharded ? (size_t) rank * s_len : 0);
             int8_t * d_s = (int8_t *) alloc_vram(out.device_id, s_len);
             if (d_s && hipMemcpy(d_s, sit->second.data() + s_off, s_len, hipMemcpyHostToDevice) == hipSuccess) {
                 out.hadamard_signs_dev = d_s;
@@ -806,16 +911,25 @@ bool MemoryManager::load_tensor(const GgufFile & file,
         const int64_t rows_pad_full = (ti.ne[1] + 15) & ~15ll;
         const size_t  plane_sw_full = (size_t) rows_pad_full * rb_full;
 
-        if (world_size > 1 && shard_dim == 1 && ti.n_dims >= 2 &&
-            (ti.ne[1] % world_size == 0) && ((ti.ne[1] / world_size) % 16 == 0)) {
+        const bool swiz_d1_ok = (world_size > 1 && shard_dim == 1 && ti.n_dims >= 2) &&
+            (has_custom ? (custom_off + custom_len <= ti.ne[1] && (custom_off % 16 == 0) && (custom_len % 16 == 0))
+                        : ((ti.ne[1] % world_size == 0) && ((ti.ne[1] / world_size) % 16 == 0)));
+        const bool swiz_d0_ok = (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2) &&
+            (has_custom ? (custom_off + custom_len <= ti.ne[0] &&
+                           (custom_off % tr.block_elems == 0) && (custom_len % tr.block_elems == 0))
+                        : ((ti.ne[0] / tr.block_elems) % world_size == 0));
+
+        if (swiz_d1_ok) {
             // Column-parallel TP slice on pre-swizzled tiles (100% contiguous per plane, ZERO preswizzling!).
-            const int64_t rows_local = ti.ne[1] / world_size;
+            const int64_t rows_off   = has_custom ? custom_off : (int64_t) rank * (ti.ne[1] / world_size);
+            const int64_t rows_local = has_custom ? custom_len : (ti.ne[1] / world_size);
+            const size_t  plane_off  = (size_t) rows_off * rb_full;
             const size_t  plane_loc  = (size_t) rows_local * rb_full;
             out.ne[1]   = rows_local;
             slice_bytes = (size_t) n_planes * plane_loc;
             host_buf.resize(slice_bytes);
             for (int64_t p = 0; p < n_planes; ++p) {
-                const uint64_t rel_off = (uint64_t) ((size_t) p * plane_sw_full + (size_t) rank * plane_loc);
+                const uint64_t rel_off = (uint64_t) ((size_t) p * plane_sw_full + plane_off);
                 if (mapped) {
                     std::memcpy(host_buf.data() + (size_t) p * plane_loc, mapped + rel_off, plane_loc);
                 } else if (!file.read_tensor_slice(ti, rel_off, host_buf.data() + (size_t) p * plane_loc, plane_loc)) {
@@ -824,19 +938,20 @@ bool MemoryManager::load_tensor(const GgufFile & file,
             }
             upload_ptr       = host_buf.data();
             already_swizzled = true;
-        } else if (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2 &&
-                   ((ti.ne[0] / tr.block_elems) % world_size == 0)) {
+        } else if (swiz_d0_ok) {
             // Row-parallel TP slice along K-blocks inside each 16-row tile (ZERO preswizzling!).
-            const int64_t cols_local = ti.ne[0] / world_size;
+            const int64_t cols_off   = has_custom ? custom_off : (int64_t) rank * (ti.ne[0] / world_size);
+            const int64_t cols_local = has_custom ? custom_len : (ti.ne[0] / world_size);
             const int64_t n_tiles    = rows_pad_full / 16;
             const size_t  tile_full  = 16 * rb_full;
+            const size_t  tile_off   = 16 * row_nbytes(ti.type, cols_off);
             const size_t  tile_loc   = 16 * row_nbytes(ti.type, cols_local);
             const int64_t tot_tiles  = n_planes * n_tiles;
             out.ne[0]   = cols_local;
             slice_bytes = (size_t) tot_tiles * tile_loc;
             host_buf.resize(slice_bytes);
             for (int64_t t = 0; t < tot_tiles; ++t) {
-                const uint64_t rel_off = (uint64_t) ((size_t) t * tile_full + (size_t) rank * tile_loc);
+                const uint64_t rel_off = (uint64_t) ((size_t) t * tile_full + tile_off);
                 if (mapped) {
                     std::memcpy(host_buf.data() + (size_t) t * tile_loc, mapped + rel_off, tile_loc);
                 } else if (!file.read_tensor_slice(ti, rel_off, host_buf.data() + (size_t) t * tile_loc, tile_loc)) {
@@ -845,9 +960,9 @@ bool MemoryManager::load_tensor(const GgufFile & file,
             }
             upload_ptr       = host_buf.data();
             already_swizzled = true;
-        } else if (world_size <= 1 || shard_dim < 0 ||
+        } else if (!has_custom && (world_size <= 1 || shard_dim < 0 ||
                    (shard_dim == 1 && ti.ne[1] % world_size != 0) ||
-                   (shard_dim == 0 && (ti.ne[0] / tr.block_elems) % world_size != 0)) {
+                   (shard_dim == 0 && (ti.ne[0] / tr.block_elems) % world_size != 0))) {
             // Replicated or Single-GPU: DIRECT mmap -> VRAM hipMemcpy! ZERO CPU copy, ZERO preswizzling!
             slice_bytes = ti.nbytes;
             if (mapped) {
@@ -894,15 +1009,23 @@ bool MemoryManager::load_tensor(const GgufFile & file,
         const uint8_t * src_base = unswiz_src ? unswiz_src : (const uint8_t *) file.mapped_ptr(ti);
         slice_bytes = unswiz_src ? unswiz_full.size() : ti.nbytes;
 
-        if (world_size > 1 && shard_dim == 1 && ti.n_dims >= 2 && (ti.ne[1] % world_size == 0)) {
-            const int64_t rows_local = ti.ne[1] / world_size;
+        const bool raw_d1_ok = (world_size > 1 && shard_dim == 1 && ti.n_dims >= 2) &&
+            (has_custom ? (custom_off + custom_len <= ti.ne[1]) : (ti.ne[1] % world_size == 0));
+        const bool raw_d0_ok = (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2) &&
+            (has_custom ? (custom_off + custom_len <= ti.ne[0] &&
+                           (custom_off % tr.block_elems == 0) && (custom_len % tr.block_elems == 0))
+                        : ((ti.ne[0] / tr.block_elems) % world_size == 0));
+
+        if (raw_d1_ok) {
+            const int64_t rows_off   = has_custom ? custom_off : (int64_t) rank * (ti.ne[1] / world_size);
+            const int64_t rows_local = has_custom ? custom_len : (ti.ne[1] / world_size);
             const size_t  rb         = row_nbytes(ti.type, ti.ne[0]);
             const int64_t n_planes   = ti.ne[2] * ti.ne[3];
             out.ne[1] = rows_local;
             slice_bytes = (size_t) n_planes * (size_t) rows_local * rb;
             host_buf.resize(slice_bytes);
             for (int64_t p = 0; p < n_planes; ++p) {
-                const size_t rel_off = ((size_t) p * (size_t) ti.ne[1] + (size_t) rank * (size_t) rows_local) * rb;
+                const size_t rel_off = ((size_t) p * (size_t) ti.ne[1] + (size_t) rows_off) * rb;
                 if (src_base) {
                     std::memcpy(host_buf.data() + (size_t) p * (size_t) rows_local * rb, src_base + rel_off, (size_t) rows_local * rb);
                 } else if (!file.read_tensor_slice(ti, rel_off, host_buf.data() + (size_t) p * (size_t) rows_local * rb, (size_t) rows_local * rb)) {
@@ -910,17 +1033,18 @@ bool MemoryManager::load_tensor(const GgufFile & file,
                 }
             }
             raw_ptr = host_buf.data();
-        } else if (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2 &&
-                   ((ti.ne[0] / tr.block_elems) % world_size == 0)) {
-            const int64_t cols_local = ti.ne[0] / world_size;
+        } else if (raw_d0_ok) {
+            const int64_t cols_off   = has_custom ? custom_off : (int64_t) rank * (ti.ne[0] / world_size);
+            const int64_t cols_local = has_custom ? custom_len : (ti.ne[0] / world_size);
             const size_t  rb_full    = row_nbytes(ti.type, ti.ne[0]);
+            const size_t  col_off_b  = row_nbytes(ti.type, cols_off);
             const size_t  rb_local   = row_nbytes(ti.type, cols_local);
             const int64_t n_rows     = ti.ne[1] * ti.ne[2] * ti.ne[3];
             out.ne[0] = cols_local;
             slice_bytes = (size_t) n_rows * rb_local;
             host_buf.resize(slice_bytes);
             for (int64_t r = 0; r < n_rows; ++r) {
-                const size_t rel_off = (size_t) r * rb_full + (size_t) rank * rb_local;
+                const size_t rel_off = (size_t) r * rb_full + col_off_b;
                 if (src_base) {
                     std::memcpy(host_buf.data() + (size_t) r * rb_local, src_base + rel_off, rb_local);
                 } else if (!file.read_tensor_slice(ti, rel_off, host_buf.data() + (size_t) r * rb_local, rb_local)) {

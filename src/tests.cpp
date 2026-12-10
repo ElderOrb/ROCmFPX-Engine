@@ -899,6 +899,88 @@ bool test_dflash2_kernels_parity(int dev_id) {
     return ok;
 }
 
+bool test_asymmetric_tp_slicing() {
+    std::printf("[TEST 9] Asymmetric TP MoE Split Math + Bit-Exact AMD_TILE16_SWIZ Slicing (dim0 & dim1)\n");
+    bool ok = true;
+
+    // 1. Verify Bresenham per-layer splitter invariants on Qwen3.8 shape (48 layers, n_ff_exp=640, align=64).
+    std::vector<std::vector<int64_t>> off, len;
+    compute_moe_tp_splits(48, 640, 64, { 0.625, 0.375 }, off, len);
+    int64_t s0 = 0, s1 = 0;
+    for (int il = 0; il < 48; ++il) {
+        const int64_t l0 = len[(size_t) il][0], l1 = len[(size_t) il][1];
+        if (off[(size_t) il][0] != 0 || off[(size_t) il][1] != l0 ||
+            l0 + l1 != 640 || l0 < 64 || l1 < 64 || (l0 % 64) != 0 || (l1 % 64) != 0) {
+            ok = false;
+        }
+        s0 += l0; s1 += l1;
+    }
+    const bool split_exact = (s0 == 48 * 400 && s1 == 48 * 240); // 62.5% / 37.5% exact!
+    if (!split_exact) ok = false;
+
+    // 2. Verify bit-exact dim-1 asymmetric slice (448 / 192 rows) on pre-swizzled Q2_0_ROCME8!
+    std::mt19937 rng(2026);
+    {
+        const int64_t K = 256, M = 640, m0 = 448, m1 = 192;
+        const size_t rb = row_nbytes(TensorType::Q2_0_ROCME8, K);
+        std::vector<uint8_t> raw((size_t) M * rb);
+        for (auto & b : raw) b = (uint8_t) (rng() & 0xFF);
+        std::vector<uint8_t> sw_full(raw.size());
+        MemoryManager::preswizzle_tile16(raw.data(), sw_full.data(), TensorType::Q2_0_ROCME8, M, K);
+
+        std::vector<uint8_t> sw_ref0((size_t) m0 * rb), sw_ref1((size_t) m1 * rb);
+        MemoryManager::preswizzle_tile16(raw.data(),               sw_ref0.data(), TensorType::Q2_0_ROCME8, m0, K);
+        MemoryManager::preswizzle_tile16(raw.data() + m0 * rb,     sw_ref1.data(), TensorType::Q2_0_ROCME8, m1, K);
+
+        if (std::memcmp(sw_full.data(),           sw_ref0.data(), sw_ref0.size()) != 0 ||
+            std::memcmp(sw_full.data() + m0 * rb, sw_ref1.data(), sw_ref1.size()) != 0) {
+            ok = false;
+        }
+    }
+
+    // 3. Verify bit-exact dim-0 asymmetric slice (448 / 192 cols) on pre-swizzled Q4_0_ROCMI4!
+    {
+        const int64_t K = 640, M = 128, k0 = 448, k1 = 192;
+        const size_t rb_full = row_nbytes(TensorType::Q4_0_ROCMI4, K);
+        const size_t rb0     = row_nbytes(TensorType::Q4_0_ROCMI4, k0);
+        const size_t rb1     = row_nbytes(TensorType::Q4_0_ROCMI4, k1);
+        std::vector<uint8_t> raw((size_t) M * rb_full);
+        for (auto & b : raw) b = (uint8_t) (rng() & 0xFF);
+        std::vector<uint8_t> sw_full(raw.size());
+        MemoryManager::preswizzle_tile16(raw.data(), sw_full.data(), TensorType::Q4_0_ROCMI4, M, K);
+
+        // Extract dim-0 asymmetric slices directly from pre-swizzled tiles (same logic as load_tensor)
+        const int64_t n_tiles = M / 16;
+        std::vector<uint8_t> sw_sl0((size_t) M * rb0), sw_sl1((size_t) M * rb1);
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = sw_full.data() + (size_t) t * 16 * rb_full;
+            std::memcpy(sw_sl0.data() + (size_t) t * 16 * rb0, st,            16 * rb0);
+            std::memcpy(sw_sl1.data() + (size_t) t * 16 * rb1, st + 16 * rb0, 16 * rb1);
+        }
+
+        // Compare against unswizzled row-major slices re-swizzled from scratch!
+        std::vector<uint8_t> raw0((size_t) M * rb0), raw1((size_t) M * rb1);
+        for (int64_t r = 0; r < M; ++r) {
+            std::memcpy(raw0.data() + (size_t) r * rb0, raw.data() + (size_t) r * rb_full,       rb0);
+            std::memcpy(raw1.data() + (size_t) r * rb1, raw.data() + (size_t) r * rb_full + rb0, rb1);
+        }
+        std::vector<uint8_t> sw_ref0(raw0.size()), sw_ref1(raw1.size());
+        MemoryManager::preswizzle_tile16(raw0.data(), sw_ref0.data(), TensorType::Q4_0_ROCMI4, M, k0);
+        MemoryManager::preswizzle_tile16(raw1.data(), sw_ref1.data(), TensorType::Q4_0_ROCMI4, M, k1);
+
+        if (std::memcmp(sw_sl0.data(), sw_ref0.data(), sw_ref0.size()) != 0 ||
+            std::memcmp(sw_sl1.data(), sw_ref1.data(), sw_ref1.size()) != 0) {
+            ok = false;
+        }
+    }
+
+    std::printf("  Split(62.5/37.5)=%.1f%%/%.1f%% | SwizDim1(448/192)+SwizDim0(448/192) bit-exact | %s\n",
+                100.0 * (double) s0 / (double) (s0 + s1),
+                100.0 * (double) s1 / (double) (s0 + s1),
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -915,6 +997,7 @@ int main() {
     ok &= test_fused_fa2_wmma_parity(test_dev);
     ok &= test_q8_kv_and_batched_splitkv_parity(test_dev);
     ok &= test_dflash2_kernels_parity(test_dev);
+    ok &= test_asymmetric_tp_slicing();
     std::printf("\n=== ROCmFPX Engine Self-Test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }
