@@ -13,6 +13,7 @@ struct ServerOptions {
     std::string api_key;       // optional bearer token; empty = allow any
     std::string model_dir;     // local model directory for Web UI browser/uploads/downloads
     std::string quantizer_bin; // path to rocmfpx-quantize binary (auto-detected if empty)
+    std::string chat_template_path; // optional Jinja2 .jinja chat template override file
     bool        allow_public = false; // false = enforce localhost / RFC-1918 LAN / Tailscale CGNAT only
     bool        enable_webui = true;  // false (--no-webui) = headless OpenAI API only, disables dashboard & /api/*
 };

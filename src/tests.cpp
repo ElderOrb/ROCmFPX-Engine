@@ -1,5 +1,7 @@
 #include "rocmfpx/comm.hpp"
 #include "rocmfpx/engine.hpp"
+#include "rocmfpx/jinja.hpp"
+#include "rocmfpx/json.hpp"
 #include "rocmfpx/kernels.hpp"
 #include "rocmfpx/memory.hpp"
 #include "rocmfpx/speculative.hpp"
@@ -1201,6 +1203,123 @@ bool test_usb4_transport_and_hip_graph(int dev_id) {
     return ok;
 }
 
+bool test_universal_jinja_chat_templates() {
+    std::printf("[TEST 11] Universal MIT Jinja2 Chat-Template Engine (Macros, Namespace, Slicing, Fallback Families, Multi-Turn Tools)\n");
+    bool ok = true;
+
+    // 1. Test core Jinja2 features used by real HF/GGUF templates (macro + defaults, namespace, block set, generation, [::-1], tuples, filters)
+    {
+        const std::string tmpl =
+            "{#- comment -#}"
+            "{%- set ns = namespace(cnt=0) %}"
+            "{%- macro fmt(x, pfx='>') -%}{{- pfx ~ (x | trim | upper) -}}{%- endmacro -%}"
+            "{%- set hdr -%}SYS:{{ tools | length }}{%- endset -%}"
+            "{{- hdr }}|"
+            "{%- generation -%}"
+            "{%- for m in messages[::-1] if m.role in ('user', 'assistant') -%}"
+                "{%- set ns.cnt = ns.cnt + 1 -%}"
+                "{{- fmt(m.content) }}{%- if not loop.last %},{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- endgeneration -%}"
+            "|N={{ ns.cnt }}";
+
+        Json msgs = Json::make_arr();
+        Json m0 = Json::make_obj(); m0.set("role", Json::make_str("system")); m0.set("content", Json::make_str("ignore"));
+        Json m1 = Json::make_obj(); m1.set("role", Json::make_str("user")); m1.set("content", Json::make_str("  hello "));
+        Json m2 = Json::make_obj(); m2.set("role", Json::make_str("assistant")); m2.set("content", Json::make_str(" world "));
+        msgs.arr = { m0, m1, m2 };
+
+        Json tools = Json::make_arr();
+        Json t0 = Json::make_obj(); t0.set("type", Json::make_str("function"));
+        tools.arr.push_back(t0);
+
+        auto r = render_chat_template(tmpl, msgs, &tools, true, "", "");
+        const std::string exp = "SYS:1|>WORLD,>HELLO|N=2";
+        if (!r.ok || r.text != exp) {
+            std::printf("  Core Jinja mismatch: ok=%d got='%s' exp='%s' err='%s'\n",
+                        (int) r.ok, r.text.c_str(), exp.c_str(), r.error.c_str());
+            ok = false;
+        }
+    }
+
+    // 2. Test fallback family auto-detection & multi-turn tool rendering across Llama3, Mistral, Gemma, DeepSeek, ChatML
+    Json conv = Json::make_arr();
+    {
+        Json s = Json::make_obj(); s.set("role", Json::make_str("developer")); s.set("content", Json::make_str("Be concise."));
+        Json u = Json::make_obj(); u.set("role", Json::make_str("user")); u.set("content", Json::make_str("Check weather"));
+        Json fn = Json::make_obj(); fn.set("name", Json::make_str("get_weather")); fn.set("arguments", Json::make_str("{\"city\":\"Tokyo\"}"));
+        Json tc = Json::make_obj(); tc.set("function", fn);
+        Json tcs = Json::make_arr(); tcs.arr.push_back(tc);
+        Json a = Json::make_obj(); a.set("role", Json::make_str("assistant")); a.set("content", Json::make_str("")); a.set("tool_calls", tcs);
+        Json tr = Json::make_obj(); tr.set("role", Json::make_str("tool")); tr.set("content", Json::make_str("22C sunny"));
+        conv.arr = { s, u, a, tr };
+    }
+    Json tools = Json::make_arr();
+    {
+        Json fn = Json::make_obj(); fn.set("name", Json::make_str("get_weather"));
+        Json t = Json::make_obj(); t.set("type", Json::make_str("function")); t.set("function", fn);
+        tools.arr.push_back(t);
+    }
+
+    auto check_family = [&](const char * arch, const std::vector<std::string> & vocab,
+                            const char * exp_fam, const char * must_contain) {
+        ModelConfig cfg;
+        cfg.architecture = arch;
+        SimpleTokenizer tok;
+        tok.init_from_vocab(vocab, {}, 0, 1, true);
+        auto prof = build_chat_template_profile(cfg, tok);
+        auto rr   = render_chat_template(prof.effective_tmpl, conv, &tools, true, vocab[0], vocab[1]);
+        if (prof.family != exp_fam || !rr.ok || rr.text.find(must_contain) == std::string::npos) {
+            std::printf("  Family '%s' failed: fam=%s ok=%d err='%s'\n",
+                        exp_fam, prof.family.c_str(), (int) rr.ok, rr.error.c_str());
+            ok = false;
+        }
+    };
+    check_family("llama",    { "<|begin_of_text|>", "<|eot_id|>", "<|start_header_id|>", "<|end_header_id|>", "<|python_tag|>" }, "llama3",   "<|python_tag|>{\"name\": \"get_weather\"");
+    check_family("mistral",  { "<s>", "</s>", "[INST]", "[/INST]", "[TOOL_CALLS]" },                                               "mistral",  "[TOOL_CALLS]");
+    check_family("gemma3",   { "<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>" },                                             "gemma",    "<start_of_turn>model\n");
+    check_family("deepseek2",{ "<\xef\xbd\x9c" "begin\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>", "</s>", "<\xef\xbd\x9c" "User\xef\xbd\x9c>" }, "deepseek", "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>");
+    check_family("qwen3",    { "<|endoftext|>", "<|im_end|>", "<|im_start|>", "<think>", "</think>" },                             "chatml",   "<tool_call>");
+
+    // 3. Test thinking_open auto-detection (both <think> and <thought>)
+    {
+        auto r1 = render_chat_template("<|im_start|>assistant\n<think>\n", conv, nullptr, true, "", "");
+        auto r2 = render_chat_template("<|im_start|>assistant\n<think>\n</think>\n", conv, nullptr, true, "", "");
+        auto r3 = render_chat_template("<start_of_turn>model\n<thought>\n", conv, nullptr, true, "", "");
+        if (!r1.ok || !r1.thinking_open || !r2.ok || r2.thinking_open || !r3.ok || !r3.thinking_open) {
+            std::printf("  thinking_open detection mismatch\n");
+            ok = false;
+        }
+    }
+
+    // 4. Optional live check against real embedded GGUF chat_template if ROCMFPX_TEST_GGUF_TPL env is set
+    if (const char * gp = std::getenv("ROCMFPX_TEST_GGUF_TPL")) {
+        GgufFile gf;
+        if (!gf.open(gp, false) || gf.config().chat_template.empty()) {
+            std::printf("  Real GGUF template load failed for %s\n", gp);
+            ok = false;
+        } else {
+            Json kw = Json::make_obj();
+            kw.set("enable_thinking", Json::make_bool(true));
+            kw.set("reasoning_effort", Json::make_str("low"));
+            const auto & t = gf.tokenizer();
+            const std::string bs = (gf.config().bos_token_id >= 0 && (size_t) gf.config().bos_token_id < t.id_to_token.size()) ? t.id_to_token[(size_t) gf.config().bos_token_id] : "";
+            const std::string es = (gf.config().eos_token_id >= 0 && (size_t) gf.config().eos_token_id < t.id_to_token.size()) ? t.id_to_token[(size_t) gf.config().eos_token_id] : "";
+            auto rr = render_chat_template(gf.config().chat_template, conv, &tools, true, bs, es, &kw);
+            if (!rr.ok || rr.text.empty()) {
+                std::printf("  Real GGUF template render FAILED for %s: %s\n", gp, rr.error.c_str());
+                ok = false;
+            } else {
+                std::printf("  Real GGUF template (%s, %zuB) -> rendered %zuB (thinking_open=%d) | OK\n",
+                            gf.config().architecture.c_str(), gf.config().chat_template.size(), rr.text.size(), (int) rr.thinking_open);
+            }
+        }
+    }
+
+    std::printf("  CoreJinja + 5 Families (Llama3/Mistral/Gemma/DeepSeek/ChatML) + ThinkDetect | %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1219,6 +1338,7 @@ int main() {
     ok &= test_dflash2_kernels_parity(test_dev);
     ok &= test_asymmetric_tp_slicing();
     ok &= test_usb4_transport_and_hip_graph(test_dev);
+    ok &= test_universal_jinja_chat_templates();
     std::printf("\n=== ROCmFPX Engine Self-Test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

@@ -156,6 +156,7 @@ void print_usage() {
         "  --allow-public        Allow non-LAN/non-Tailscale public IPs (disabled by default)\n"
         "  --model-dir <path>    Local models folder for Web UI browser, HF downloads & uploads\n"
         "  --quantizer <path>    Path to rocmfpx-quantize binary (auto-detected next to engine)\n"
+        "  --chat-template <f>   Optional custom Jinja2 chat template file (.jinja) overriding model metadata\n"
     );
 }
 
@@ -261,6 +262,7 @@ int main(int argc, char ** argv) {
         else if (a == "--allow-public")               srv_opts.allow_public = true;
         else if (a == "--model-dir" && need(1))       srv_opts.model_dir = argv[++i];
         else if (a == "--quantizer" && need(1))       srv_opts.quantizer_bin = argv[++i];
+        else if (a == "--chat-template" && need(1))   srv_opts.chat_template_path = argv[++i];
         else if (a == "--reps" && need(1))            reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--ppl" && need(1))             ppl_file = argv[++i];
         else if (a == "--chunks" && need(1))          ppl_chunks = std::max(1, std::atoi(argv[++i]));

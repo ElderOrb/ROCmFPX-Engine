@@ -86,6 +86,7 @@ struct ModelConfig {
     int32_t     eos_token_id = -1;
     int32_t     pad_token_id = -1;
     bool        add_bos      = false;
+    std::string chat_template; // Raw Jinja2 chat template from GGUF / tokenizer_config.json / chat_template.jinja
     bool        has_attn_gate     = false; // Qwen3.5 / Qwen4 joint Q+gate attention output sigmoid gate
     bool        has_sep_attn_gate = false; // Separate blk.{i}.attn_gate.weight on full-attention layers (MiniCPM5)
     bool        tied_embeddings   = false;

@@ -539,6 +539,9 @@ std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_lev
     j.set("has_sep_attn_gate", Json::make_bool(c.has_sep_attn_gate));
     j.set("tied_embeddings", Json::make_bool(c.tied_embeddings));
     j.set("tok_byte_level", Json::make_bool(tok_byte_level));
+    if (!c.chat_template.empty()) {
+        j.set("chat_template", Json::make_str(c.chat_template));
+    }
     return json_dump(j);
 }
 
@@ -613,8 +616,42 @@ bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c
     c.has_attn_gate       = j.bool_or("has_attn_gate", false);
     c.has_sep_attn_gate   = j.bool_or("has_sep_attn_gate", false);
     c.tied_embeddings     = j.bool_or("tied_embeddings", false);
+    c.chat_template       = j.str_or("chat_template", "");
     tok_byte_level        = j.bool_or("tok_byte_level", true);
     return true;
+}
+
+static void load_hf_chat_template(const std::string & dir, ModelConfig & cfg) {
+    if (!cfg.chat_template.empty()) return;
+    std::string raw;
+    if (read_text_file(dir + "/chat_template.jinja", raw) && !raw.empty()) {
+        cfg.chat_template = std::move(raw);
+        return;
+    }
+    if (read_text_file(dir + "/tokenizer_config.json", raw) && !raw.empty()) {
+        Json tc;
+        JsonParser jp(raw);
+        if (jp.parse(tc) && tc.is_obj()) {
+            if (const Json * ct = tc.get("chat_template")) {
+                if (ct->is_str() && !ct->sval.empty()) {
+                    cfg.chat_template = ct->sval;
+                } else if (ct->is_arr()) {
+                    for (const auto & item : ct->arr) {
+                        if (!item.is_obj()) continue;
+                        const std::string nm = item.str_or("name");
+                        const std::string tp = item.str_or("template");
+                        if (!tp.empty() && (cfg.chat_template.empty() || nm == "default")) {
+                            cfg.chat_template = tp;
+                            if (nm == "default") break;
+                        }
+                    }
+                }
+            }
+            if (tc.get("add_bos_token") && tc.get("add_bos_token")->is_bool()) {
+                cfg.add_bos = tc.get("add_bos_token")->bval;
+            }
+        }
+    }
 }
 
 static bool load_hf_tokenizer_json(const std::string & dir, ModelConfig & cfg, SimpleTokenizer & tok) {
@@ -993,6 +1030,7 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
     } else {
         (void) load_hf_tokenizer_json(base_dir, cfg_, tok_);
     }
+    load_hf_chat_template(base_dir, cfg_);
 
     if (!use_mmap) {
         for (auto & s : shards_) {
@@ -1073,6 +1111,7 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
             if (key == "general.architecture") cfg_.architecture = v;
             else if (key == "general.name") cfg_.name = v;
             else if (key == "tokenizer.ggml.model") tok_model = v;
+            else if (key == "tokenizer.chat_template") cfg_.chat_template = v;
             else kv_str[key] = std::move(v);
         } else if (vt == GGUF_FLOAT32 || vt == GGUF_FLOAT64) {
             double v = 0.0;

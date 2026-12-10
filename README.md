@@ -204,7 +204,7 @@ When `--no-webui` is active, `GET /`, `GET /index.html`, and all `/api/*` dashbo
   - Chunked WY Gated DeltaNet (GDN) recurrent attention for hybrid models.
 - **3-Tier Hybrid Memory Residency**: Resident VRAM + async-DMA Pinned Host RAM offload (`--ram-offload-mb`) + NVMe SSD pinned LRU row cache (`--ssd-cache-mb`) for giant Per-Layer Embedding (PLE) tables.
 - **7 Speculative Decoding Modes + Real DFlash2 Block-Diffusion Drafter**: `mtp`, `mtp-greedy`, `dflash`, `dflash2` (native 5-layer block-diffusion drafter with grouped dynamic causal convolutions, non-causal sliding-window attention, GPU exact Top-K, and low-rank bilinear `CandidateSelector`), `dspark` (tree), `ngram`, and `hybrid`, including lossless Leviathan rejection sampling for `T > 0` and zero-replay GDN/PLE state snapshots.
-- **Built-In OpenAI-Compatible HTTP/SSE Server**: `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming), exact chat & XML tool-calling templates for the tested models, incremental SSE tool-argument streaming, `<think>` -> `reasoning_content` parsing, and dual-slot multi-turn prefix caching.
+- **Built-In OpenAI-Compatible HTTP/SSE Server & Universal Jinja2 Chat Templates**: `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming), standalone zero-dependency MIT **Jinja2 chat-template engine** (`include/rocmfpx/jinja.hpp` + `src/jinja.cpp`) that renders each model's own embedded `tokenizer.chat_template` / `chat_template.jinja` / `tokenizer_config.json` (or `--chat-template <file>` override, with automatic ChatML / Llama 3 / Mistral / Gemma / DeepSeek fallbacks), auto-detected thinking tags (`<think>`, `<thought>`, `<|thought|>`) with missing-`</think>` tool-call recovery, universal tool-call parser (Qwen XML, Hermes/OpenAI JSON, MiniCPM XML, GLM `<arg_key>`, Llama `<|python_tag|>`, Mistral `[TOOL_CALLS]`, DeepSeek `<｜tool▁call▁begin｜>`), incremental SSE tool-argument streaming, and dual-slot multi-turn prefix caching.
 
 ---
 
@@ -582,7 +582,7 @@ Native pre-swizzled `rocmfpx_v1` `.safetensors` (`Qwen3.8-Flash-Next-Q2_0_ROCME8
 - **Pre-Swizzled `.safetensors` (`rocmfpx_v1`) vs `.gguf` Load Time (82.70 GiB, 2× TP)**: **`18.01 s`** vs **`47.22 s`** (**`2.62×` faster startup**, **29.2 s saved** per launch; warm OS cache **`~10 s`**).
 - **Quality (`WikiText-2` PPL, 32 chunks / 8,192 scored tokens, multi-GPU TP exact FP64 cross-entropy)**: **`11.1498 ± 0.3506`** (`28.9 s` total; pure 2.25-bit `Q2_0_ROCME8` — exact BF16 KLD requires streaming the 330 GiB BF16 reference from NVMe and is pending).
 - **Live OpenAI Server (`ctx=32768`, `F16` KV, Hybrid DFlash2 `B=8`)**: Verified **`119.00 tok/s`** warm steady-state decode over `/v1/chat/completions` (`68.3 ms` prefill) alongside the live Web Dashboard (`/`).
-- **Self-Test & Kernel Parity**: All 10 GPU self-tests pass (`test-rocmfpx-engine`, including `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA, `[TEST 8]` DFlash2 kernels, `[TEST 9]` asymmetric TP MoE split + bit-exact `AMD_TILE16_SWIZ` dim-0 & dim-1 slicing, and `[TEST 10]` Dual-USB4 4-stream nonce pairing + F32/BF16 AllReduce + 10× HIP Graph replay + fused HC-Norm-Q8 + 4 MiB host-direct CRC sync).
+- **Self-Test & Kernel Parity**: All 11 GPU/CPU self-tests pass (`test-rocmfpx-engine`, including `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA, `[TEST 8]` DFlash2 kernels, `[TEST 9]` asymmetric TP MoE split + bit-exact `AMD_TILE16_SWIZ` dim-0 & dim-1 slicing, `[TEST 10]` Dual-USB4 4-stream nonce pairing + F32/BF16 AllReduce + 10× HIP Graph replay + fused HC-Norm-Q8 + 4 MiB host-direct CRC sync, and `[TEST 11]` universal MIT Jinja2 chat-template engine across Llama3 / Mistral / Gemma / DeepSeek / ChatML + real embedded GGUF templates).
 
 ---
 
@@ -600,6 +600,7 @@ CMakeLists.txt               # CMake C++20 + HIP build (ROCMFPX_ALL_ARCHES for R
 include/rocmfpx/
   types.hpp                  # GGUF/ROCmFPX/ROCmTrellis type traits & host helpers
   json.hpp                   # Zero-dependency RFC-8259 JSON parser & serializer
+  jinja.hpp                  # Zero-dependency MIT Jinja2 chat-template renderer & family profile detector
   gguf.hpp                   # Unified GGUF v3 + Native ROCmFPX .safetensors + HF .safetensors loader
   memory.hpp                 # 3-tier VRAM / Pinned Host RAM / NVMe SSD LRU + UMA APU manager
   comm.hpp                   # RCCL + PCIe-P2P + Dual-USB4 multi-node communicator
@@ -610,7 +611,8 @@ include/rocmfpx/
   server.hpp                 # OpenAI HTTP/SSE server & Web UI options
   webui.hpp                  # Embedded single-page Web Dashboard + HF Downloader + Quantizer UI
 src/
-  gguf.cpp                   # GGUF v3 + rocmfpx_v1 .safetensors + HF safetensors/tokenizer loader
+  gguf.cpp                   # GGUF v3 + rocmfpx_v1 .safetensors + HF safetensors/tokenizer/chat_template loader
+  jinja.cpp                  # Standalone MIT Jinja2 chat-template engine (macros, namespaces, filters, fallbacks)
   memory.cpp                 # Zero-preswizzle direct DMA loader + Tile-16 preswizzler + TP sharding
   comm.cpp                   # RCCL AllReduce / AllGather / ReduceScatter + P2P + Dual-USB4 integration
   usb4.cpp                   # Dual-USB4 /dev/tbstream* + TCP striped transport, coherent ring, host-direct sync, control RPC
@@ -620,7 +622,7 @@ src/
   server.cpp                 # POSIX HTTP/1.1 + SSE server, GPU telemetry, HF downloader, upload & quantizer jobs
   quantize.cpp               # Standalone rocmfpx-quantize CLI (GGUF/BF16 -> pre-swizzled .safetensors)
   cli.cpp                    # CLI entrypoint
-  tests.cpp                  # 10-test GPU verification suite (incl. ROCME8/FP2/FP6, DFlash2, asymmetric TP, Dual-USB4)
+  tests.cpp                  # 11-test verification suite (incl. ROCME8/FP2/FP6, DFlash2, asymmetric TP, Dual-USB4, Jinja2)
 scripts/
   usb4-setup.sh              # Configure Linux 7.2+ thunderbolt_stream (/dev/tbstream*) or Linux 6.x USB4 IP links
   usb4-pair.sh               # 2-node SSH pair launcher for Dual-USB4 distributed TP=2

@@ -1,4 +1,5 @@
 #include "rocmfpx/server.hpp"
+#include "rocmfpx/jinja.hpp"
 #include "rocmfpx/json.hpp"
 #include "rocmfpx/webui.hpp"
 
@@ -260,10 +261,102 @@ struct PromptBuildResult {
     ParamTypeMap         param_types;
 };
 
+void extract_param_types_from_tools(const Json * tools_json, ParamTypeMap & param_types) {
+    if (!tools_json || !tools_json->is_arr()) return;
+    for (const auto & item : tools_json->arr) {
+        if (!item.is_obj()) continue;
+        const Json * fn = item.get("function");
+        if (!fn || !fn->is_obj()) fn = &item;
+        const std::string name = fn->str_or("name");
+        if (name.empty()) continue;
+        const Json * params = fn->get("parameters");
+        if (params && params->is_obj()) {
+            const Json * props = params->get("properties");
+            if (props && props->is_obj()) {
+                for (size_t pi = 0; pi < props->keys.size(); ++pi) {
+                    const std::string & pname = props->keys[pi];
+                    const Json & pval = props->vals[pi];
+                    if (pval.is_obj()) {
+                        param_types[name][pname] = pval.str_or("type", "string");
+                    }
+                }
+            }
+        }
+    }
+}
+
 PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
                                     const ModelConfig & cfg,
+                                    const ChatTemplateProfile & prof,
                                     const Json & req) {
     PromptBuildResult res;
+    extract_param_types_from_tools(req.get("tools"), res.param_types);
+
+    const bool is_qwen38   = (cfg.architecture == "qwen4exp");
+    const bool is_minicpm5 = (cfg.architecture == "minicpm5_moe");
+    const bool is_legacy_qwen4 = (cfg.architecture == "qwen4" || cfg.architecture == "qwen35");
+
+    // Use the model's real Jinja2 chat_template whenever embedded/custom, OR for any general LLM architecture!
+    // (Legacy pre-packed rocmfpx_v1 files without an embedded template still use their exact built-in fast paths.)
+    const bool use_jinja = (prof.family == "custom-jinja" || prof.family == "embedded-jinja") ||
+                           (!is_qwen38 && !is_minicpm5 && !is_legacy_qwen4);
+    if (use_jinja && !prof.effective_tmpl.empty()) {
+        const Json * j_msgs = req.get("messages");
+        Json empty_msgs = Json::make_arr();
+        const Json & msgs_ref = (j_msgs && j_msgs->is_arr()) ? *j_msgs : empty_msgs;
+
+        Json extra_kw = Json::make_obj();
+        if (const Json * ctk = req.get("chat_template_kwargs"); ctk && ctk->is_obj()) {
+            extra_kw = *ctk;
+        }
+        if (const Json * je = req.get("enable_thinking"); je && !extra_kw.get("enable_thinking")) {
+            extra_kw.set("enable_thinking", *je);
+        }
+        if (const Json * jr = req.get("reasoning_effort"); jr && !extra_kw.get("reasoning_effort")) {
+            extra_kw.set("reasoning_effort", *jr);
+        }
+
+        const std::string bos_str = (cfg.bos_token_id >= 0 && (size_t) cfg.bos_token_id < tok.id_to_token.size())
+                                        ? tok.id_to_token[(size_t) cfg.bos_token_id] : "";
+        const std::string eos_str = (cfg.eos_token_id >= 0 && (size_t) cfg.eos_token_id < tok.id_to_token.size())
+                                        ? tok.id_to_token[(size_t) cfg.eos_token_id] : "";
+
+        JinjaRenderResult jres = render_chat_template(
+            prof.effective_tmpl, msgs_ref, req.get("tools"), /*add_generation_prompt=*/true,
+            bos_str, eos_str, &extra_kw);
+        if (jres.ok) {
+            if (cfg.add_bos && cfg.bos_token_id >= 0 &&
+                (bos_str.empty() || jres.text.compare(0, bos_str.size(), bos_str) != 0)) {
+                res.tokens.push_back(cfg.bos_token_id);
+            }
+            auto ids = tok.encode(jres.text, false, /*parse_special=*/true);
+            res.tokens.insert(res.tokens.end(), ids.begin(), ids.end());
+            res.thinking_active = jres.thinking_open;
+
+            // Locate end of leading system+tools turn for 0.15ms multi-turn KV prefix checkpointing.
+            static const char * kTurnEnds[] = { "<|im_end|>\n", "<|eot_id|>", "<end_of_turn>\n", "[/AVAILABLE_TOOLS]" };
+            for (const char * te : kTurnEnds) {
+                size_t p = jres.text.find(te);
+                if (p != std::string::npos) {
+                    const size_t cut = p + std::strlen(te);
+                    if (cut > 64 && cut < jres.text.size()) {
+                        auto pfx_ids = tok.encode(jres.text.substr(0, cut), false, /*parse_special=*/true);
+                        const int base_off = (cfg.add_bos && cfg.bos_token_id >= 0 &&
+                                              (bos_str.empty() || jres.text.compare(0, bos_str.size(), bos_str) != 0)) ? 1 : 0;
+                        const int plen = base_off + (int) pfx_ids.size();
+                        if (plen > 32 && plen < (int) res.tokens.size()) {
+                            res.prefix_ckpt_len = plen;
+                        }
+                    }
+                    break;
+                }
+            }
+            return res;
+        }
+        std::fprintf(stderr, "rocmfpx: Jinja chat_template render error (%s) — falling back to built-in preset\n",
+                     jres.error.c_str());
+    }
+
     const int32_t id_im_start  = tok.find_token_id("<|im_start|>");
     const int32_t id_im_end    = tok.find_token_id("<|im_end|>");
     const int32_t id_think_s   = tok.find_token_id("<think>");
@@ -296,7 +389,6 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
         preserve_thinking = ctk->get("preserve_thinking")->bval;
     }
 
-    const bool is_qwen38 = (cfg.architecture == "qwen4exp");
     std::string effort = is_qwen38 ? "xhigh" : "high";
     if (j_re && j_re->is_str() && !j_re->sval.empty()) {
         effort = j_re->sval;
@@ -469,7 +561,6 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
         return res;
     }
 
-    const bool is_minicpm5 = (cfg.architecture == "minicpm5_moe");
     if (is_minicpm5) {
         // Official MiniCPM5-15B-A2.5B chat & XML tool-calling template (exact match to GGUF tokenizer.chat_template!)
         const std::string tools_str = render_tools_block(req.get("tools"), res.param_types, /*is_minicpm5=*/true);
@@ -951,7 +1042,67 @@ bool parse_tool_call_block(const std::string & raw,
         return true;
     }
 
-    // Format 2: Fallback JSON format: {"name": "...", "arguments": {...}}
+    // Format 1c: GLM XML format:
+    //   NAME\n<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>
+    if (trimmed.find("<arg_key>") != std::string::npos) {
+        size_t ak = trimmed.find("<arg_key>");
+        out.name = trim_ws(trimmed.substr(0, ak));
+        if (!out.name.empty()) {
+            Json args = Json::make_obj();
+            size_t cur = ak;
+            while (true) {
+                size_t kb = trimmed.find("<arg_key>", cur);
+                if (kb == std::string::npos) break;
+                kb += 9;
+                size_t ke = trimmed.find("</arg_key>", kb);
+                if (ke == std::string::npos) break;
+                const std::string key = trim_ws(trimmed.substr(kb, ke - kb));
+                size_t vb = trimmed.find("<arg_value>", ke + 10);
+                if (vb == std::string::npos) break;
+                vb += 11;
+                size_t ve = trimmed.find("</arg_value>", vb);
+                if (ve == std::string::npos) ve = trimmed.size();
+                std::string val = trim_ws(trimmed.substr(vb, ve - vb));
+                std::string expected_type = "string";
+                if (auto fit = param_types.find(out.name); fit != param_types.end()) {
+                    if (auto pit = fit->second.find(key); pit != fit->second.end()) expected_type = pit->second;
+                }
+                if (expected_type != "string") {
+                    Json pv;
+                    if (parse_json_or_py_literal(val, pv)) args.set(key, std::move(pv));
+                    else                                   args.set(key, Json::make_str(val));
+                } else {
+                    args.set(key, Json::make_str(val));
+                }
+                cur = (ve < trimmed.size()) ? (ve + 12) : trimmed.size();
+            }
+            out.arguments_json = json_dump(args);
+            return true;
+        }
+    }
+
+    // Format 1d: DeepSeek tool_call format:
+    //   function<｜tool▁sep｜>NAME\n```json\n{...}\n```
+    const std::string ds_sep = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>";
+    if (size_t sp = trimmed.find(ds_sep); sp != std::string::npos) {
+        size_t nb = sp + ds_sep.size();
+        size_t nl = trimmed.find('\n', nb);
+        out.name = trim_ws(nl == std::string::npos ? trimmed.substr(nb) : trimmed.substr(nb, nl - nb));
+        if (!out.name.empty()) {
+            std::string body = (nl == std::string::npos) ? "{}" : trim_ws(trimmed.substr(nl + 1));
+            if (body.rfind("```json", 0) == 0) body = trim_ws(body.substr(7));
+            else if (body.rfind("```", 0) == 0) body = trim_ws(body.substr(3));
+            if (body.size() >= 3 && body.compare(body.size() - 3, 3, "```") == 0) {
+                body = trim_ws(body.substr(0, body.size() - 3));
+            }
+            Json jargs;
+            JsonParser jp(body);
+            out.arguments_json = (jp.parse(jargs) && jargs.is_obj()) ? json_dump(jargs) : "{}";
+            return true;
+        }
+    }
+
+    // Format 2: Fallback JSON format: {"name": "...", "arguments": {...}} or {"name": "...", "parameters": {...}}
     Json j;
     JsonParser jp(trimmed);
     if (jp.parse(j) && j.is_obj()) {
@@ -962,6 +1113,46 @@ bool parse_tool_call_block(const std::string & raw,
         if (!a || a->is_null()) out.arguments_json = "{}";
         else if (a->is_str())   out.arguments_json = a->sval;
         else                    out.arguments_json = json_dump(*a);
+        return true;
+    }
+    return false;
+}
+
+bool parse_tool_call_blocks(const std::string & raw,
+                            const ParamTypeMap & param_types,
+                            int start_index,
+                            std::vector<ParsedToolCall> & out_list) {
+    const std::string trimmed = trim_ws(raw);
+    if (trimmed.empty()) return false;
+    // Handle JSON array of tool calls (e.g. Mistral [TOOL_CALLS][{"name":...}, ...])
+    if (trimmed.front() == '[') {
+        Json arr;
+        JsonParser jp(trimmed);
+        if (jp.parse(arr) && arr.is_arr()) {
+            int idx = start_index;
+            for (const auto & item : arr.arr) {
+                if (!item.is_obj()) continue;
+                const Json * fn = (item.get("function") && item.get("function")->is_obj()) ? item.get("function") : &item;
+                const std::string name = fn->str_or("name");
+                if (name.empty()) continue;
+                ParsedToolCall tc;
+                tc.index = idx;
+                tc.id    = next_tool_call_id(idx);
+                tc.name  = name;
+                const Json * a = fn->get("arguments");
+                if (!a) a = fn->get("parameters");
+                if (!a || a->is_null()) tc.arguments_json = "{}";
+                else if (a->is_str())   tc.arguments_json = a->sval;
+                else                    tc.arguments_json = json_dump(*a);
+                out_list.push_back(std::move(tc));
+                ++idx;
+            }
+            if (!out_list.empty()) return true;
+        }
+    }
+    ParsedToolCall single;
+    if (parse_tool_call_block(trimmed, param_types, start_index, single)) {
+        out_list.push_back(std::move(single));
         return true;
     }
     return false;
@@ -979,12 +1170,19 @@ public:
                       std::function<bool(const std::string &)> on_content,
                       std::function<bool(const ParsedToolCall &)> on_tool_call,
                       std::function<bool(const ToolCallDelta &)> on_tool_delta = nullptr,
-                      bool is_minicpm5 = false)
+                      bool is_minicpm5 = false,
+                      const ChatTemplateProfile * prof = nullptr)
         : state_(starts_in_think ? ST_THINK : ST_CONTENT),
           id_think_end_(id_think_end),
           id_tc_start_(id_tc_start),
           id_tc_end_(id_tc_end),
           is_minicpm5_(is_minicpm5),
+          think_start_tag_(prof ? prof->think_start : "<think>"),
+          think_end_tag_(prof ? prof->think_end : "</think>"),
+          uses_llama_py_(prof && prof->uses_llama_python),
+          uses_mistral_tc_(prof && prof->uses_mistral_tc),
+          uses_deepseek_tc_(prof && prof->uses_deepseek_tc),
+          uses_glm_tc_(prof && prof->uses_glm_tc),
           param_types_(param_types),
           on_reasoning_(std::move(on_reasoning)),
           on_content_(std::move(on_content)),
@@ -1066,6 +1264,8 @@ private:
 
     void enter_tool_call() {
         state_ = ST_TOOL_CALL;
+        active_tc_open_  = is_minicpm5_ ? "<function name=\"" : "<tool_call>";
+        active_tc_close_ = is_minicpm5_ ? "</function>"       : "</tool_call>";
         reset_tool_state();
     }
 
@@ -1134,25 +1334,29 @@ private:
             return true;
         }
 
-        ParsedToolCall tc;
-        if (parse_tool_call_block(tool_buf_, param_types_, tool_count_, tc)) {
-            ++tool_count_;
+        std::vector<ParsedToolCall> tcs;
+        if (parse_tool_call_blocks(tool_buf_, param_types_, tool_count_, tcs)) {
+            tool_count_ += (int) tcs.size();
             reset_tool_state();
             state_ = ST_CONTENT;
             strip_lead_nl_ = true;
-            if (on_tool_delta_) {
-                ToolCallDelta d;
-                d.index     = tc.index;
-                d.id        = tc.id;
-                d.name      = tc.name;
-                d.arguments = tc.arguments_json;
-                d.is_start  = true;
-                return on_tool_delta_(d);
+            for (const auto & tc : tcs) {
+                if (on_tool_delta_) {
+                    ToolCallDelta d;
+                    d.index     = tc.index;
+                    d.id        = tc.id;
+                    d.name      = tc.name;
+                    d.arguments = tc.arguments_json;
+                    d.is_start  = true;
+                    if (!on_tool_delta_(d)) return false;
+                } else if (on_tool_call_) {
+                    if (!on_tool_call_(tc)) return false;
+                }
             }
-            return on_tool_call_ ? on_tool_call_(tc) : true;
+            return true;
         }
         // If malformed, emit raw text so nothing is silently lost.
-        const std::string fallback = is_minicpm5_ ? tool_buf_ : ("<tool_call>" + tool_buf_);
+        const std::string fallback = is_minicpm5_ ? tool_buf_ : (active_tc_open_ + tool_buf_);
         reset_tool_state();
         state_ = ST_CONTENT;
         return emit_content(fallback);
@@ -1339,11 +1543,24 @@ private:
         if (s.empty()) return true;
         if (state_ == ST_THINK) {
             pending_ += s;
-            const std::string tag    = "</think>";
-            const std::string tc_tag = is_minicpm5_ ? "<function name=\"" : "<tool_call>\n<function=";
+            const std::string & tag = think_end_tag_;
+            // Detect closing think tag OR an unexpected direct tool call emitted without closing think tag!
+            std::vector<std::pair<std::string, std::string>> direct_tc;
+            if (is_minicpm5_)      direct_tc.push_back({ "<function name=\"", "</function>" });
+            else                   direct_tc.push_back({ "<tool_call>\n<function=", "</tool_call>" });
+            if (uses_llama_py_)    direct_tc.push_back({ "<|python_tag|>", "" });
+            if (uses_mistral_tc_)  direct_tc.push_back({ "[TOOL_CALLS]", "" });
+            if (uses_deepseek_tc_) direct_tc.push_back({ "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
+                                                         "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
+
             size_t pos_th = pending_.find(tag);
-            size_t pos_tc = pending_.find(tc_tag);
-            if (pos_th != std::string::npos && (pos_tc == std::string::npos || pos_th <= pos_tc)) {
+            size_t best_tc = std::string::npos;
+            size_t best_idx = 0;
+            for (size_t i = 0; i < direct_tc.size(); ++i) {
+                size_t p = pending_.find(direct_tc[i].first);
+                if (p != std::string::npos && p < best_tc) { best_tc = p; best_idx = i; }
+            }
+            if (pos_th != std::string::npos && (best_tc == std::string::npos || pos_th <= best_tc)) {
                 if (!emit_reasoning(pending_.substr(0, pos_th))) return false;
                 std::string rest = pending_.substr(pos_th + tag.size());
                 pending_.clear();
@@ -1351,16 +1568,21 @@ private:
                 strip_lead_nl_ = true;
                 return process_text(rest);
             }
-            if (pos_tc != std::string::npos) {
-                if (!emit_reasoning(pending_.substr(0, pos_tc))) return false;
-                const size_t skip = is_minicpm5_ ? 0 : std::strlen("<tool_call>");
-                std::string rest = pending_.substr(pos_tc + skip);
+            if (best_tc != std::string::npos) {
+                if (!emit_reasoning(pending_.substr(0, best_tc))) return false;
+                const std::string & open_t = direct_tc[best_idx].first;
+                const size_t skip = is_minicpm5_ ? 0 : (open_t.rfind("<tool_call>", 0) == 0 ? std::strlen("<tool_call>") : open_t.size());
+                std::string rest = pending_.substr(best_tc + skip);
                 pending_.clear();
                 enter_tool_call();
+                active_tc_open_  = open_t;
+                active_tc_close_ = direct_tc[best_idx].second;
                 return process_text(rest);
             }
-            const size_t hold = std::max(partial_tag_suffix(pending_, tag),
-                                         partial_tag_suffix(pending_, tc_tag));
+            size_t hold = partial_tag_suffix(pending_, tag);
+            for (const auto & dt : direct_tc) {
+                hold = std::max(hold, partial_tag_suffix(pending_, dt.first));
+            }
             if (pending_.size() > hold) {
                 const size_t emit_n = pending_.size() - hold;
                 if (!emit_reasoning(pending_.substr(0, emit_n))) return false;
@@ -1370,17 +1592,46 @@ private:
         }
         if (state_ == ST_CONTENT) {
             pending_ += s;
-            const std::string tag = is_minicpm5_ ? "<function name=\"" : "<tool_call>";
-            size_t pos = pending_.find(tag);
-            if (pos != std::string::npos) {
-                if (!emit_content(pending_.substr(0, pos))) return false;
-                std::string rest = pending_.substr(pos + tag.size());
+            // Support opening a thinking block mid-response (for templates that don't prefill <think>) AND universal tool tags!
+            std::vector<std::pair<std::string, std::string>> tc_tags;
+            if (is_minicpm5_) {
+                tc_tags.push_back({ "<function name=\"", "</function>" });
+            } else {
+                tc_tags.push_back({ "<tool_call>", "</tool_call>" });
+            }
+            if (uses_llama_py_)    tc_tags.push_back({ "<|python_tag|>", "" });
+            if (uses_mistral_tc_)  tc_tags.push_back({ "[TOOL_CALLS]", "" });
+            if (uses_deepseek_tc_) tc_tags.push_back({ "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
+                                                       "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
+
+            size_t pos_ts = (!think_start_tag_.empty() && tool_count_ == 0) ? pending_.find(think_start_tag_) : std::string::npos;
+            size_t best_tc = std::string::npos;
+            size_t best_idx = 0;
+            for (size_t i = 0; i < tc_tags.size(); ++i) {
+                size_t p = pending_.find(tc_tags[i].first);
+                if (p != std::string::npos && p < best_tc) { best_tc = p; best_idx = i; }
+            }
+            if (pos_ts != std::string::npos && (best_tc == std::string::npos || pos_ts < best_tc)) {
+                if (!emit_content(pending_.substr(0, pos_ts))) return false;
+                std::string rest = pending_.substr(pos_ts + think_start_tag_.size());
                 pending_.clear();
-                enter_tool_call();
-                if (is_minicpm5_) tool_buf_ = tag;
+                state_ = ST_THINK;
                 return process_text(rest);
             }
-            const size_t hold = partial_tag_suffix(pending_, tag);
+            if (best_tc != std::string::npos) {
+                if (!emit_content(pending_.substr(0, best_tc))) return false;
+                const std::string & open_t  = tc_tags[best_idx].first;
+                const std::string & close_t = tc_tags[best_idx].second;
+                std::string rest = pending_.substr(best_tc + open_t.size());
+                pending_.clear();
+                enter_tool_call();
+                active_tc_open_  = open_t;
+                active_tc_close_ = close_t;
+                if (is_minicpm5_ && open_t == "<function name=\"") tool_buf_ = open_t;
+                return process_text(rest);
+            }
+            size_t hold = (!think_start_tag_.empty() && tool_count_ == 0) ? partial_tag_suffix(pending_, think_start_tag_) : 0;
+            for (const auto & tt : tc_tags) hold = std::max(hold, partial_tag_suffix(pending_, tt.first));
             if (pending_.size() > hold) {
                 const size_t emit_n = pending_.size() - hold;
                 if (!emit_content(pending_.substr(0, emit_n))) return false;
@@ -1390,16 +1641,18 @@ private:
         }
         // ST_TOOL_CALL
         tool_buf_ += s;
-        if (on_tool_delta_ && !is_minicpm5_) {
+        if (on_tool_delta_ && !is_minicpm5_ && !uses_glm_tc_ && active_tc_close_ == "</tool_call>") {
             return process_tool_streaming();
         }
-        const std::string tag = is_minicpm5_ ? "</function>" : "</tool_call>";
-        size_t pos = tool_buf_.find(tag);
-        if (pos != std::string::npos) {
-            std::string rest = tool_buf_.substr(pos + tag.size());
-            tool_buf_.resize(is_minicpm5_ ? (pos + tag.size()) : pos);
-            if (!commit_tool_call()) return false;
-            return process_text(rest);
+        const std::string & close_tag = active_tc_close_;
+        if (!close_tag.empty()) {
+            size_t pos = tool_buf_.find(close_tag);
+            if (pos != std::string::npos) {
+                std::string rest = tool_buf_.substr(pos + close_tag.size());
+                tool_buf_.resize(is_minicpm5_ ? (pos + close_tag.size()) : pos);
+                if (!commit_tool_call()) return false;
+                return process_text(rest);
+            }
         }
         return true;
     }
@@ -1409,6 +1662,14 @@ private:
     int32_t id_tc_start_  = -1;
     int32_t id_tc_end_    = -1;
     bool    is_minicpm5_  = false;
+    std::string think_start_tag_ = "<think>";
+    std::string think_end_tag_   = "</think>";
+    bool    uses_llama_py_       = false;
+    bool    uses_mistral_tc_     = false;
+    bool    uses_deepseek_tc_    = false;
+    bool    uses_glm_tc_         = false;
+    std::string active_tc_open_  = "<tool_call>";
+    std::string active_tc_close_ = "</tool_call>";
     const ParamTypeMap & param_types_;
     std::function<bool(const std::string &)> on_reasoning_;
     std::function<bool(const std::string &)> on_content_;
@@ -1963,9 +2224,24 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
     timeval tv{ 1, 0 };
     (void) ::setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    std::printf("ROCmFPX %s listening on http://%s:%d (API: /v1, model='%s', ctx=%d, spec=%d, webui=%s, access=%s)\n",
+    std::string custom_tmpl;
+    if (!opts.chat_template_path.empty()) {
+        std::ifstream ifs(opts.chat_template_path, std::ios::binary);
+        if (ifs) {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            custom_tmpl = oss.str();
+        } else {
+            std::fprintf(stderr, "rocmfpx-server: WARNING could not open --chat-template '%s'\n",
+                         opts.chat_template_path.c_str());
+        }
+    }
+    const ChatTemplateProfile tmpl_profile = build_chat_template_profile(engine.config(), engine.tokenizer(), custom_tmpl);
+
+    std::printf("ROCmFPX %s listening on http://%s:%d (API: /v1, model='%s', template=%s, ctx=%d, spec=%d, webui=%s, access=%s)\n",
                 opts.enable_webui ? "OpenAI Server & Alpha Web Dashboard" : "OpenAI API Server (headless)",
                 opts.host.c_str(), opts.port, opts.model_alias.c_str(),
+                tmpl_profile.family.c_str(),
                 engine.max_seq_len(), (int) engine.options().spec.mode,
                 opts.enable_webui ? "ON" : "OFF",
                 opts.allow_public ? "PUBLIC" : "LAN+Tailscale-only");
@@ -2533,7 +2809,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
             // Build exact model chat + tool-call token prompt first so we know whether thinking is active.
             const SimpleTokenizer & tok = engine.tokenizer();
-            PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), body);
+            PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), tmpl_profile, body);
             if ((int) pbr.tokens.size() >= engine.max_seq_len() - 32) {
                 send_json_response(cfd, 400, "Bad Request",
                                    "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}");
@@ -2572,14 +2848,14 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 }
             }
 
-            const int32_t id_im_end    = tok.find_token_id("<|im_end|>");
-            const int32_t id_eot       = tok.find_token_id("<|endoftext|>");
-            const int32_t id_think_end = tok.find_token_id("</think>");
-            const int32_t id_tc_start  = is_minicpm5 ? tok.find_token_id("<function")   : tok.find_token_id("<tool_call>");
-            const int32_t id_tc_end    = is_minicpm5 ? tok.find_token_id("</function>") : tok.find_token_id("</tool_call>");
-            if (id_im_end >= 0) sp.stop_token_ids.push_back(id_im_end);
-            if (id_eot >= 0)    sp.stop_token_ids.push_back(id_eot);
-            if (engine.config().eos_token_id >= 0) sp.stop_token_ids.push_back(engine.config().eos_token_id);
+            const int32_t id_think_end = tmpl_profile.id_think_end;
+            const int32_t id_tc_start  = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("<function")
+                                                                       : tok.find_token_id("<tool_call>");
+            const int32_t id_tc_end    = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("</function>")
+                                                                       : tok.find_token_id("</tool_call>");
+            for (int32_t sid : tmpl_profile.stop_token_ids) {
+                sp.stop_token_ids.push_back(sid);
+            }
 
             const int64_t created = unix_now_s();
             const uint64_t seq = ++req_seq;
@@ -2636,7 +2912,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                         sock_ok = send_str(cfd, make_sse_chunk(cmpl_id, created, req_model, json_dump(delta), nullptr));
                         return sock_ok;
                     },
-                    is_minicpm5);
+                    tmpl_profile.uses_minicpm_xml,
+                    &tmpl_profile);
 
                 RunMetrics m;
                 const bool gen_ok = engine.generate_tokens(
@@ -2677,7 +2954,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     [&](const std::string & ctxt) -> bool { full_content   += ctxt; return true; },
                     [&](const ParsedToolCall & tc) -> bool { full_tools.push_back(tc); return true; },
                     nullptr,
-                    is_minicpm5);
+                    tmpl_profile.uses_minicpm_xml,
+                    &tmpl_profile);
 
                 RunMetrics m;
                 const bool gen_ok = engine.generate_tokens(
