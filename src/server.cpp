@@ -2507,11 +2507,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 include_usage = so->bool_or("include_usage", true);
             }
 
-            int max_tokens = 4096;
+            int max_tokens = 16384;
             if (body.get("max_completion_tokens") && body.get("max_completion_tokens")->is_num()) {
-                max_tokens = (int) body.int_or("max_completion_tokens", 4096);
+                max_tokens = (int) body.int_or("max_completion_tokens", 16384);
             } else if (body.get("max_tokens") && body.get("max_tokens")->is_num()) {
-                max_tokens = (int) body.int_or("max_tokens", 4096);
+                max_tokens = (int) body.int_or("max_tokens", 16384);
             }
             max_tokens = std::max(1, std::min(max_tokens, engine.max_seq_len() - 64));
 

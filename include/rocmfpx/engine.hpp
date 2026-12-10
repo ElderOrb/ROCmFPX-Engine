@@ -274,6 +274,7 @@ struct RankState {
         float         rope_freq_base   = 10000.0f;
         float         rms_eps          = 1e-6f;
         int           ctx_len          = 0;
+        int           kv_cap           = 0;
         std::vector<int> layer_to_slot; // [target n_layer] -> -1 or slot 0..n_slots-1
         DeviceTensor  fc;               // [D, n_slots * D] BF16
         float *       d_hidden_norm    = nullptr;

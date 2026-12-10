@@ -1044,6 +1044,9 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             df.rope_freq_base = dcfg.rope_freq_base;
             df.rms_eps        = dcfg.rms_eps;
             df.ctx_len        = 0;
+            df.kv_cap         = (df.cfg.sliding_window > 0)
+                                    ? std::min(opts_.max_seq_len, std::max(4096, df.cfg.sliding_window * 2))
+                                    : opts_.max_seq_len;
 
             auto load_df_f32 = [&](const std::string & nm, float *& out_dev) -> bool {
                 const auto * ti = draft_gguf_.find_tensor(nm);
@@ -1129,7 +1132,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 ok = ok && load_df_mat(lp + "mlp.up_proj.weight",                  L.w_up);
                 ok = ok && load_df_mat(lp + "mlp.down_proj.weight",                L.w_down);
 
-                const size_t kv_bytes = (size_t) df.n_head_kv * (size_t) opts_.max_seq_len *
+                const size_t kv_bytes = (size_t) df.n_head_kv * (size_t) df.kv_cap *
                                         (size_t) df.head_dim * sizeof(uint16_t);
                 df.kv_k[(size_t) l] = (uint16_t *) mem_.alloc_vram(rs.device_id, kv_bytes);
                 df.kv_v[(size_t) l] = (uint16_t *) mem_.alloc_vram(rs.device_id, kv_bytes);
@@ -2717,8 +2720,8 @@ bool InferenceEngine::dflash2_inject_context(int pos_start, int n_new) {
                                      df.kv_k[(size_t) l], df.kv_v[(size_t) l],
                                      nc, pos_start + off,
                                      0, df.n_head_kv, df.head_dim, df.head_dim,
-                                     df.rope_freq_base, opts_.max_seq_len, st,
-                                     nullptr, nullptr, L.d_k_norm, df.rms_eps);
+                                     df.rope_freq_base, df.kv_cap, st,
+                                     nullptr, nullptr, L.d_k_norm, df.rms_eps, /*kv_ring=*/true);
         }
     }
     (void) hipStreamSynchronize(st);
@@ -3099,7 +3102,7 @@ bool InferenceEngine::draft_block_parallel(const std::vector<int32_t> & history,
                                         df.head_dim, df.rope_freq_base, df.rms_eps, st);
             launch_dflash2_attn(df.d_q, df.kv_k[(size_t) l], df.kv_v[(size_t) l], df.d_k, df.d_v,
                                 df.d_attn_out, B, df.ctx_len, df.cfg.sliding_window,
-                                df.n_head, df.n_head_kv, df.head_dim, opts_.max_seq_len, attn_scale, st);
+                                df.n_head, df.n_head_kv, df.head_dim, df.kv_cap, attn_scale, st);
 
             launch_linear(rs.kctx, L.w_o, df.d_attn_out, df.d_sub_out, B, nullptr, st);
             launch_dflash2_conv(df.d_sub_out, df.d_dyn, L.d_attn_conv_base, df.d_conv_out, B, D, conv_k, conv_g, 1, st);

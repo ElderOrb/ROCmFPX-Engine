@@ -188,7 +188,8 @@ void launch_rope_and_kv_store(float * q, float * k, const float * v,
                               const int32_t * d_pos = nullptr,
                               const float * q_norm_w = nullptr,
                               const float * k_norm_w = nullptr,
-                              float norm_eps = 1e-6f);
+                              float norm_eps = 1e-6f,
+                              bool kv_ring = false);
 void launch_rope_and_kv_store_q8(float * q, float * k, const float * v,
                                  int8_t * k_q, uint16_t * k_s,
                                  int8_t * v_q, uint16_t * v_s,

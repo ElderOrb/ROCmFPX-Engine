@@ -3748,7 +3748,8 @@ __global__ void k_rope_and_kv_store(float * __restrict__ q, float * __restrict__
                                     int64_t max_seq,
                                     const float * __restrict__ q_norm_w,
                                     const float * __restrict__ k_norm_w,
-                                    float norm_eps) {
+                                    float norm_eps,
+                                    bool kv_ring) {
     const int64_t pos_start = d_pos ? (int64_t) (*d_pos) : pos_start_arg;
     const int64_t tok = blockIdx.y;
     const int64_t h   = blockIdx.x;
@@ -3819,9 +3820,10 @@ __global__ void k_rope_and_kv_store(float * __restrict__ q, float * __restrict__
             kh[i + half_rope] = x0 * s + x1 * c;
         }
         __syncthreads();
-        // Store into [n_head_kv, max_seq, head_dim] FP16 KV cache (64-bit safe up to 1M+ context!).
-        if (pos < max_seq) {
-            const size_t row_off = ((size_t) h * (size_t) max_seq + (size_t) pos) * (size_t) head_dim;
+        // Store into [n_head_kv, max_seq, head_dim] FP16 KV cache (supports optional circular ring buffer for sliding-window drafters!).
+        if (kv_ring || pos < max_seq) {
+            const size_t kv_slot = kv_ring ? (size_t) (pos % max_seq) : (size_t) pos;
+            const size_t row_off = ((size_t) h * (size_t) max_seq + kv_slot) * (size_t) head_dim;
             uint16_t * kc = k_cache + row_off;
             uint16_t * vc = v_cache + row_off;
             for (int64_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
@@ -13560,12 +13562,13 @@ void launch_rope_and_kv_store(float * q, float * k, const float * v,
                               int64_t head_dim, int64_t rope_dim, float freq_base,
                               int64_t max_seq, hipStream_t stream,
                               const int32_t * d_pos,
-                              const float * q_norm_w, const float * k_norm_w, float norm_eps) {
+                              const float * q_norm_w, const float * k_norm_w, float norm_eps,
+                              bool kv_ring) {
     dim3 grid((uint32_t) std::max(n_head, n_head_kv), (uint32_t) n_tokens);
     hipLaunchKernelGGL(k_rope_and_kv_store, grid, dim3(128), 0, stream,
                        q, k, v, k_cache, v_cache, n_tokens, pos_start, d_pos,
                        n_head, n_head_kv, head_dim, rope_dim, freq_base, max_seq,
-                       q_norm_w, k_norm_w, norm_eps);
+                       q_norm_w, k_norm_w, norm_eps, kv_ring);
 }
 
 void launch_rope_and_kv_store_q8(float * q, float * k, const float * v,
@@ -14927,15 +14930,17 @@ static __global__ void k_dflash2_attn(const float * __restrict__ q_blk,
         return s_red[0];
     };
 
-    const int64_t ctx_eff   = min(ctx_len, max_seq);
+    const int64_t ctx_eff   = ctx_len;
     const int64_t q_pos     = ctx_eff + b;
-    const int64_t win_start = (sliding_window > 0) ? max((int64_t) 0, q_pos - sliding_window + 1) : (int64_t) 0;
+    const int64_t win_lim   = (sliding_window > 0) ? min(sliding_window, max_seq) : max_seq;
+    const int64_t win_start = max((int64_t) 0, (sliding_window > 0) ? (q_pos - win_lim + 1) : (ctx_eff - max_seq));
     const size_t  kv_head_off = (size_t) h_kv * (size_t) max_seq * (size_t) head_dim;
 
-    // 1. Attend over sliding-window target context KV cache (FP16)
+    // 1. Attend over sliding-window target context KV cache (FP16 circular ring indexed by kp % max_seq)
     for (int64_t kp = win_start; kp < ctx_eff; ++kp) {
-        const uint16_t * kr = k_ctx + kv_head_off + (size_t) kp * (size_t) head_dim;
-        const uint16_t * vr = v_ctx + kv_head_off + (size_t) kp * (size_t) head_dim;
+        const size_t kv_slot = (size_t) (kp % max_seq);
+        const uint16_t * kr = k_ctx + kv_head_off + kv_slot * (size_t) head_dim;
+        const uint16_t * vr = v_ctx + kv_head_off + kv_slot * (size_t) head_dim;
         float dot = 0.0f;
         for (int j = 0; j < n_iter && j < 4; ++j) {
             const int64_t d = (int64_t) tid + (int64_t) j * 128;
