@@ -278,27 +278,50 @@ For large BF16 checkpoints that exceed one GPU's VRAM, enable Tier-1 pinned Host
   --ppl /path/to/wiki.test.raw --chunks 32
 ```
 
-### 4. Native Pre-Swizzled `.safetensors` Quantizer (`rocmfpx-quantize`)
+### 4. How to Quantize Properly for ROCmFPX-Engine (`rocmfpx-quantize`)
 
-Convert an existing ROCmFPX `.gguf` to pre-swizzled `rocmfpx_v1` `.safetensors` (zero loss, ~1.5 GB/s, cuts model load time nearly in half with 100% bit-exact parity):
+`build/rocmfpx-quantize` is a standalone, multithreaded quantizer and pre-swizzler that produces **single-file, self-contained `rocmfpx_v1` `.safetensors`** models (pre-swizzled `AMD_TILE16_SWIZ` weights, Hadamard-256 signs, scales, model config, and embedded tokenizer).
+
+#### Choosing the Right ROCmFPX Format
+
+| Format (`-t`) | Bits / Weight | Alignment Req | Best For | Recommended Flags |
+|---|---:|---|---|---|
+| **`Q4_T_ROCMFPX`** | `~4.37 bpw` | `K % 256 == 0` | **Best quality / lowest PPL & KLD** (near-lossless vs BF16) | `--hadamard 256 --trellis-beam 8` *(or `16` for even tighter PPL)* |
+| **`Q4_0_ROCMI4`** | `~4.25 bpw` | `K % 32 == 0` | **Maximum decode & prefill speed** on RDNA4/3/3.5 | `--hadamard 256` *(optional; omit if targeting max speed without FWHT)* |
+| **`Q3_T_ROCMFPX`** | `~3.37 bpw` | `K % 256 == 0` | **Compact VRAM** while keeping strong coherence | `--hadamard 256 --trellis-beam 8` |
+| **`Q2_T_ROCMFPX`** | `~2.37 bpw` | `K % 256 == 0` | Ultra-compact experiments *(avoid crushing attention/SSM to 2-bit)* | `--hadamard 256 --trellis-beam 8` |
+| **`Q8_0`** | `8.50 bpw` | `K % 32 == 0` | Near-BF16 reference / sensitive layers | *(no Hadamard needed)* |
+| **`copy`** | *unchanged* | any | **Lossless zero-dequant repack** of an existing ROCmFPX `.gguf` (incl. imatrix/hybrid quants) into pre-swizzled `.safetensors` | `-t copy` *(cuts load time `1.8×–2.6×`)* |
+
+#### Automatic Sensitive-Tensor Protection & Best Practices
+- **Sensitive tensors are protected automatically:** When quantizing from BF16/F16/F32, `rocmfpx-quantize` automatically keeps norms, biases, MoE routers, SSM/conv states, and 1D tensors at full precision, and keeps `token_embd.weight` & `output.weight` at high-precision `Q8_0` (never crushed to 2–4 bit).
+- **Always leave Tile-16 preswizzling ON** (default; do not pass `--no-preswizzle` unless debugging): on-disk `AMD_TILE16_SWIZ` cuts startup load time by `1.8×–2.6×` with 100% bit-exact greedy parity.
+- **Avoid pure 2-bit on reasoning models:** On large MoE reasoning models (like `Qwen3.8-Flash-Next`), crushing attention, SSM, Hyper-Connections, and `ffn_down_exps` to 2-bit causes mid-`<think>` loops (`PPL = 11.15`). Keep sensitive projections at 4–6 bit (e.g., `HYBRID-I4-E8`, `PPL = 2.60`) or use `Q4_T_ROCMFPX` / `Q4_0_ROCMI4`.
+- **Imatrix / Mixed-Precision Hybrid Quants:** Standalone `rocmfpx-quantize` performs fast zero-imatrix quantization directly from BF16/F16/F32 Hugging Face `.safetensors` directories or `.gguf` files. If you want imatrix-calibrated or custom per-tensor hybrid recipes (like `Q4_T_ROCMFPX-ldlq-had256` or `HYBRID-I4-E8`), quantize to `.gguf` using [ROCmFPX](https://github.com/ROCmFPX/ROCmFPX) `llama-quantize --imatrix ...` and then repack losslessly into pre-swizzled `.safetensors` with `-t copy`.
+
+#### Copy-Paste Quantization Recipes
 
 ```bash
+# Recipe A — Best Quality from BF16 Hugging Face directory (or single .safetensors / .gguf):
 ./build/rocmfpx-quantize \
-  -i /path/to/MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX.gguf \
-  -o /path/to/MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX.safetensors \
+  -i /path/to/hf_bf16_model_dir \
+  -o /path/to/model-Q4_T_ROCMFPX-had256.safetensors \
+  -t Q4_T_ROCMFPX --hadamard 256 --trellis-beam 8
+
+# Recipe B — Maximum Speed from BF16:
+./build/rocmfpx-quantize \
+  -i /path/to/hf_bf16_model_dir \
+  -o /path/to/model-Q4_0_ROCMI4-had256.safetensors \
+  -t Q4_0_ROCMI4 --hadamard 256
+
+# Recipe C — Lossless Zero-Dequant Repack of an existing ROCmFPX / Hybrid .gguf (~1.1–1.5 GB/s):
+./build/rocmfpx-quantize \
+  -i /path/to/Qwen4-35B-A3B-Q4_T_ROCMFPX-ldlq-had256.gguf \
+  -o /path/to/Qwen4-35B-A3B-Q4_T_ROCMFPX-ldlq-had256.safetensors \
   -t copy
 ```
 
-Or quantize directly from BF16 / F16 / F32 Hugging Face `.safetensors` (single file or sharded directory) or `.gguf` with optional **Prism Hadamard-256** rotation:
-
-```bash
-./build/rocmfpx-quantize \
-  -i /path/to/model_bf16_dir_or_file \
-  -o /path/to/model-Q4_0_ROCMI4-had256.safetensors \
-  -t Q4_0_ROCMI4 --hadamard 256
-```
-
-Supported `-t` targets: `copy` (pre-swizzle repack), `Q4_T_ROCMFPX`, `Q4_0_ROCMI4`, `Q3_T_ROCMFPX`, `Q2_T_ROCMFPX`, `Q8_0`.
+*You can also drop a `.safetensors` or `.gguf` file directly into the **Quantizer Studio** tab of the alpha Web Dashboard (`http://127.0.0.1:8095/`) to quantize with a live progress bar.*
 
 ### 5. OpenAI-Compatible HTTP/SSE Server (`--server`)
 
@@ -385,6 +408,8 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 > **Only the three models below have been tested**, and **only on AMD Radeon AI PRO R9700 (`gfx1201`)** (1× and 2× R9700, 32 GiB GDDR6 / 640 GB/s each, PCIe Gen5 x16 P2P=ON, AMD Ryzen Threadripper 9980X, NVMe SSD). Other models and non-R9700 GPUs are currently untested. Full reproduction logs are in [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md).
 
 ### A. `Qwen4-35B-A3B` (40L Hybrid GDN + Full-Attn + 256E/8A MoE + PLE + Built-In `blk.40` MTP, 1M Native Context)
+
+- **Pre-Swizzled ROCmFPX `.safetensors` Downloads (Hugging Face):** [`clownz/Qwen4-35B-A3B-ROCmFPX`](https://huggingface.co/clownz/Qwen4-35B-A3B-ROCmFPX) (`Q4_T_ROCMFPX-ldlq-had256`, `Q4_0_ROCMI4`, `Q3_T_ROCMFPX-ldlq-had256`, and `mtp-Qwen4-35B-A3B-Q4_0_ROCMI4`)
 
 #### 1. Tested Quants & Model Quality (Official EvalPlus `evalplus==0.3.1` + WikiText-2 PPL + BF16 KLD)
 
