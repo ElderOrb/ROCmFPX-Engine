@@ -38,24 +38,32 @@ else()
     set(ROCMFPX_HAS_RCCL 0)
 endif()
 
-add_library(rocmfpx_core STATIC
+set(ROCMFPX_CORE_SOURCES
     src/gguf.cpp
     src/jinja.cpp
     src/memory.cpp
-    src/usb4.cpp
     src/comm.cpp
     src/kernels.hip
     src/speculative.cpp
     src/engine.cpp
     src/server.cpp
 )
+if(WIN32)
+    # src/usb4.cpp is POSIX-only (tbstream devices, readv/writev, poll, coherent mappings);
+    # the Windows build links a stub that satisfies usb4.hpp for the single-GPU path.
+    list(APPEND ROCMFPX_CORE_SOURCES src/usb4_win_stub.cpp)
+else()
+    list(APPEND ROCMFPX_CORE_SOURCES src/usb4.cpp)
+endif()
+
+add_library(rocmfpx_core STATIC ${ROCMFPX_CORE_SOURCES})
 
 set_source_files_properties(src/kernels.hip PROPERTIES LANGUAGE HIP)
 
 target_include_directories(rocmfpx_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     /opt/rocm/include
-    ${RCCL_INCLUDE_DIR}
+
 )
 
 target_compile_definitions(rocmfpx_core PUBLIC
@@ -71,7 +79,7 @@ target_compile_options(rocmfpx_core PRIVATE
 target_link_libraries(rocmfpx_core PUBLIC
     hip::host
     roc::rocblas
-    pthread
+
 )
 
 if(ROCMFPX_HAS_RCCL)
@@ -86,3 +94,14 @@ target_link_libraries(rocmfpx-quantize PRIVATE rocmfpx_core)
 
 add_executable(test-rocmfpx-engine src/tests.cpp)
 target_link_libraries(test-rocmfpx-engine PRIVATE rocmfpx_core)
+
+# --- local Windows patch (2026-12-10): RCCL is optional, pthread is Unix-only ---
+if(RCCL_INCLUDE_DIR)
+  target_include_directories(rocmfpx_core PUBLIC ${RCCL_INCLUDE_DIR})
+endif()
+if(NOT WIN32)
+  target_link_libraries(rocmfpx_core PUBLIC pthread)
+else()
+  # Winsock lives in ws2_32 on Windows.
+  target_link_libraries(rocmfpx_core PUBLIC ws2_32)
+endif()
