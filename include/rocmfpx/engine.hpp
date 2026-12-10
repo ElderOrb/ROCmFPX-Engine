@@ -29,6 +29,7 @@ struct EngineOptions {
     std::string      model_path;
     std::string      draft_model_path; // Optional standalone MTP / DFlash / DFlash2 GGUF
     MemoryPolicy     mem;
+    DistConfig       dist;
     SpecConfig       spec;
     int              max_seq_len      = 4096; // <= 0 uses model native context_length
     int              max_batch_tokens = 2048;
@@ -107,8 +108,9 @@ struct LayerWeights {
 
 // Per-GPU shard state (1 instance for single GPU, 2 instances for dual-GPU RCCL TP!).
 struct RankState {
-    int           rank      = 0;
-    int           device_id = 0;
+    int           rank        = 0;
+    int           global_rank = 0;
+    int           device_id   = 0;
     KernelContext kctx;
 
     DeviceTensor  tok_embd;
@@ -360,6 +362,8 @@ public:
     ~InferenceEngine() override;
 
     bool load(const EngineOptions & opts);
+    bool run_worker_loop();
+    bool is_distributed_worker() const { return comm_.is_usb4_distributed() && comm_.global_rank(0) != 0; }
     void reset_kv_cache();
     void reset_ple_cache(bool drop_os_pagecache = false);
     void set_spec_mode(SpecMode m) { opts_.spec.mode = m; }
@@ -453,8 +457,10 @@ private:
     int                    ckpt_mtp_kv_pos_[2]     = { 0, 0 };
     int                    ckpt_dflash2_ctx_len_[2] = { 0, 0 };
     int                    cur_pos_                = 0;
-    uint32_t               p2p_epoch_      = 0;
-    double                 load_time_ms_   = 0.0;
+    uint32_t               p2p_epoch_             = 0;
+    bool                   dist_has_draft_        = false;
+    int                    dist_force_usb4_fused_ = -1;
+    double                 load_time_ms_          = 0.0;
 
     // Persistent zero-spawn multi-GPU dispatch pool (prevents MoE host sync from serializing GPUs in prefill!)
     std::vector<std::thread>             rank_workers_;

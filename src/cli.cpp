@@ -121,6 +121,14 @@ void print_usage() {
         "  --devices <0|1|0,1>   AMD GPU indices (0, 1, or 0,1 for dual-GPU RCCL TP)\n"
         "  --parallel <tp|pp>    Multi-GPU mode: tp (RCCL Tensor Parallel, default) or pp\n"
         "  --tp-split <r0,r1|auto> Asymmetric TP MoE split ratio (default auto on uneven VRAM)\n"
+        "  --usb4 <spec>         Dual-USB4 2-node TP: auto (/dev/tbstream*), /dev/tbstream0,..., tcp[:N], or ip0:p0,ip1:p1\n"
+        "  --dist-master <h:p>   Control-plane coordinator address (e.g. 192.168.1.10:29500)\n"
+        "  --dist-rank <0|1>     Global distributed rank (0=coordinator, 1=worker)\n"
+        "  --dist-world <N>      Distributed world size (default 2 when --usb4 is set)\n"
+        "  --worker              Start headless rank-1 worker (shorthand for --dist-rank 1 --dist-world 2)\n"
+        "  --usb4-sync           Host-direct stream missing model file from rank 0 -> rank 1 over USB4 on startup\n"
+        "  --usb4-f32            Use full FP32 wire AllReduce over USB4 instead of BF16-wire compression\n"
+        "  --usb4-ring-mb <N>    Per-slot coherent USB4 ring buffer size in MiB (default 32)\n"
         "  --no-preswizzle       Disable load-time AMD Tile-16 weight preswizzling\n"
         "  --uma                 Enable Unified-Memory APU mode (auto-detected on Strix/Halo/Gorgon)\n"
         "  --ram-offload-mb <N>  Pinned host RAM offload budget in MiB (hybrid tier-1)\n"
@@ -185,6 +193,24 @@ int main(int argc, char ** argv) {
                                                   : rocmfpx::ParallelMode::TENSOR_PARALLEL;
         }
         else if (a == "--tp-split" && need(1))        opts.mem.tp_split = parse_floats(argv[++i]);
+        else if (a == "--usb4" && need(1)) {
+            opts.dist.usb4_spec = argv[++i];
+            if (opts.dist.world_size < 2) opts.dist.world_size = 2;
+        }
+        else if (a == "--dist-master" && need(1)) {
+            opts.dist.master_addr = argv[++i];
+            if (opts.dist.world_size < 2) opts.dist.world_size = 2;
+        }
+        else if (a == "--dist-rank" && need(1))       opts.dist.rank = std::atoi(argv[++i]);
+        else if (a == "--dist-world" && need(1))      opts.dist.world_size = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--worker") {
+            opts.dist.is_worker = true;
+            if (opts.dist.rank == 0) opts.dist.rank = 1;
+            if (opts.dist.world_size < 2) opts.dist.world_size = 2;
+        }
+        else if (a == "--usb4-sync")                  opts.dist.sync_model = true;
+        else if (a == "--usb4-f32")                   opts.dist.bf16_wire = false;
+        else if (a == "--usb4-ring-mb" && need(1))    opts.dist.ring_cap_mb = (size_t) std::max(1, std::atoi(argv[++i]));
         else if (a == "--no-preswizzle")              opts.mem.preswizzle_amd = false;
         else if (a == "--uma")                        opts.mem.force_uma = true;
         else if (a == "--verbose" || a == "-v")       opts.verbose = true;
@@ -279,7 +305,11 @@ int main(int argc, char ** argv) {
             if (srv_opts.quantizer_bin.empty()) srv_opts.quantizer_bin = "rocmfpx-quantize";
         }
     }
-    if (opts.mem.device_ids.size() == 1) {
+    if (opts.dist.world_size > 1) {
+        opts.mem.parallel_mode = rocmfpx::ParallelMode::TENSOR_PARALLEL;
+        if (opts.dist.usb4_spec.empty()) opts.dist.usb4_spec = "auto";
+        if (opts.dist.rank != 0) opts.dist.is_worker = true;
+    } else if (opts.mem.device_ids.size() == 1) {
         opts.mem.parallel_mode = rocmfpx::ParallelMode::SINGLE_GPU;
     } else if (opts.mem.parallel_mode == rocmfpx::ParallelMode::SINGLE_GPU) {
         opts.mem.parallel_mode = rocmfpx::ParallelMode::TENSOR_PARALLEL;
@@ -296,12 +326,12 @@ int main(int argc, char ** argv) {
     std::printf("ROCmFPX Engine Loaded: arch=%s name='%s' layers=%u embd=%u heads=%u/%u experts=%u/%u hadamard=%u\n",
                 cfg.architecture.c_str(), cfg.name.c_str(), cfg.n_layer, cfg.n_embd,
                 cfg.n_head, cfg.n_head_kv, cfg.n_expert, cfg.n_expert_used, cfg.hadamard_block_size);
-    std::printf("GPUs=%zu (%s%s%s, RCCL=%s, P2P=%s%s%s, Preswizzled=%zu tensors, Draft=%s, KV=%s, ctx=%d/%u) | Tier1 HostRAM=%.1f MiB | Tier2 SSD=%.1f MiB\n",
+    std::printf("GPUs=%zu (%s%s%s, Transport=%s, P2P=%s%s%s, Preswizzled=%zu tensors, Draft=%s, KV=%s, ctx=%d/%u) | Tier1 HostRAM=%.1f MiB | Tier2 SSD=%.1f MiB\n",
                 opts.mem.device_ids.size(),
                 ms.gpu_arch[0].empty() ? "unknown" : ms.gpu_arch[0].c_str(),
                 ms.gpu_is_uma[0] ? " UMA" : "",
                 ms.gpu_name[0].empty() ? "" : (" " + ms.gpu_name[0]).c_str(),
-                engine.comm().is_distributed() ? "ON" : "OFF",
+                engine.comm().transport_desc().c_str(),
                 engine.comm().p2p_enabled() ? "ON" : "OFF",
                 ms.tp_moe_split_desc.empty() ? "" : ", TP-MoE=",
                 ms.tp_moe_split_desc.c_str(),
@@ -313,6 +343,10 @@ int main(int argc, char ** argv) {
                 ms.ssd_backed_bytes / 1048576.0);
     for (size_t r = 0; r < opts.mem.device_ids.size(); ++r) {
         std::printf("  GPU[%d] VRAM allocated: %.1f MiB\n", opts.mem.device_ids[r], ms.vram_bytes_per_gpu[r] / 1048576.0);
+    }
+
+    if (engine.is_distributed_worker()) {
+        return engine.run_worker_loop() ? 0 : 1;
     }
 
     if (run_server) {

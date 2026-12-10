@@ -197,7 +197,7 @@ When `--no-webui` is active, `GET /`, `GET /index.html`, and all `/api/*` dashbo
   - **Native Pre-Swizzled ROCmFPX `.safetensors` (`rocmfpx_v1`)**: stores `AMD_TILE16_SWIZ` weights, Prism Hadamard-256 signs, scales, `ModelConfig`, and tokenizer in a single self-contained `.safetensors` file for **~1.8×–2.6× faster loading** with **100% bit-exact greedy parity** and **zero throughput loss**.
   - **Standard Hugging Face `.safetensors`** (single file or sharded directory with `config.json` + `tokenizer.json`) AND **full `.gguf` v3 support**.
   - **Standalone `rocmfpx-quantize` CLI**: lossless `.gguf -> pre-swizzled .safetensors` repacking (~1.1–1.5 GB/s) and direct BF16/F16/F32 -> `Q4_T_ROCMFPX` / `Q4_0_ROCMI4` / `Q3_T_ROCMFPX` / `Q2_T_ROCMFPX` / `Q8_0` quantization with optional **Prism Hadamard-256** (`--hadamard 256`).
-- **Single-GPU & Asymmetric Dual-GPU Tensor Parallelism**: Multi-GPU TP over RCCL plus direct PCIe Gen5 P2P fused AllReduce + residual add + RMSNorm/Q8 inside full-model **2-GPU HIP Graphs**. Includes automatic **Asymmetric TP MoE Sharding** (`--tp-split auto|<r0,r1,...>`) using 64-aligned per-layer Bresenham splits so mixed-headroom GPUs (e.g., `32 GiB` headless + `21 GiB` desktop GPU) stay 100% VRAM-resident with zero host spill while preserving RDNA4 INT8-WMMA prefill and zero-CPU `AMD_TILE16_SWIZ` loading.
+- **Single-GPU, Asymmetric Dual-GPU, & Dual-USB4 Multi-Node Tensor Parallelism (`TP=2`)**: Multi-GPU TP over RCCL plus direct PCIe Gen5 P2P fused AllReduce + residual add + RMSNorm/Q8 inside full-model **2-GPU HIP Graphs**, AND **2-node Dual-USB4 distributed TP** across two desktops, Strix Point, Strix Halo, or Gorgon Halo machines over mainline Linux 7.2+ `thunderbolt_stream` (`/dev/tbstream0..3`, 4 parallel channels across 2 cables) OR multi-stream TCP / IP-over-USB4 (`--usb4 tcp:4` or dual `thunderbolt0`/`thunderbolt1` links) with HIP-Graph-capturable coherent-ring collectives, bit-identical BF16-wire compression (or `--usb4-f32`), and host-direct `--usb4-sync` model transfer. Includes automatic **Asymmetric TP MoE Sharding** (`--tp-split auto|<r0,r1,...>`) using 64-aligned per-layer Bresenham splits so mixed-headroom GPUs (e.g., `32 GiB` headless + `21 GiB` desktop GPU) stay 100% VRAM-resident with zero host spill while preserving RDNA4 INT8-WMMA prefill and zero-CPU `AMD_TILE16_SWIZ` loading.
 - **Native Long Context (256K–1M Tokens)**:
   - FP16 and per-32-element `Q8_0` KV cache (`--kv-type q8_0`, auto-enabled at `ctx >= 262144`) with FP64-phase RoPE.
   - Native RDNA4 FP16-WMMA FlashAttention-2 prefill (`head_dim=256`), portable `rocBLAS` BF16 online-softmax FA2, and grouped Split-KV decode/verify kernels (`GQA-8 D=256` and `GQA-16 D=128`).
@@ -205,6 +205,88 @@ When `--no-webui` is active, `GET /`, `GET /index.html`, and all `/api/*` dashbo
 - **3-Tier Hybrid Memory Residency**: Resident VRAM + async-DMA Pinned Host RAM offload (`--ram-offload-mb`) + NVMe SSD pinned LRU row cache (`--ssd-cache-mb`) for giant Per-Layer Embedding (PLE) tables.
 - **7 Speculative Decoding Modes + Real DFlash2 Block-Diffusion Drafter**: `mtp`, `mtp-greedy`, `dflash`, `dflash2` (native 5-layer block-diffusion drafter with grouped dynamic causal convolutions, non-causal sliding-window attention, GPU exact Top-K, and low-rank bilinear `CandidateSelector`), `dspark` (tree), `ngram`, and `hybrid`, including lossless Leviathan rejection sampling for `T > 0` and zero-replay GDN/PLE state snapshots.
 - **Built-In OpenAI-Compatible HTTP/SSE Server**: `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming), exact chat & XML tool-calling templates for the tested models, incremental SSE tool-argument streaming, `<think>` -> `reasoning_content` parsing, and dual-slot multi-turn prefix caching.
+
+---
+
+## Dual-USB4 Multi-Node Distributed TP (`TP=2`)
+
+> [!IMPORTANT]
+> **Hardware Testing Status:** Dual-USB4 distributed TP (`TP=2`) is **verified** on dual Radeon AI PRO R9700 via `[TEST 10]` (4-stream nonce pairing, F32/BF16 AllReduce, 10× HIP Graph replay, fused HC+Norm+Q8, 4 MiB host-direct CRC sync) and a live 2-process `TP=2` run on `MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX.safetensors` (**100% bit-exact greedy text match**, exact WikiText-2 PPL **`12.0448`**, **`180–181 tok/s`** decode with HIP Graphs, **`5,552 tok/s`** PP512, and multi-turn OpenAI server parity). Physical USB4 cable runs between two separate Strix Point / Strix Halo / Gorgon Halo / desktop machines have **not yet been hardware-benchmarked**.
+
+Run a single model sharded across **two separate Linux machines** (desktops, Strix Point, Strix Halo, or Gorgon Halo APUs) connected by **1 or 2 direct USB4 / Thunderbolt 4 cables** — no InfiniBand, RoCE, or RCCL network plugin required.
+
+### How It Works
+- **Mainline Linux 7.2+ (`thunderbolt_stream`, `--usb4 auto`)**: Auto-discovers `/dev/tbstream0..3` (2 stream channels per USB4 cable = 4 striped channels across dual cables) and automatically pairs cable order via a control-plane nonce handshake.
+- **Linux 6.x Zero-Driver Fallback (`--usb4 tcp:4` or Dual IP-over-USB4)**: Uses the exact same multi-stream framing engine over 4 parallel TCP sockets on `thunderbolt0`/`thunderbolt1` (or standard LAN), requiring zero custom kernel modules.
+- **HIP-Graph-Capturable Coherent-Ring Collectives**: GPU post/wait/reduce kernels (`k_usb4_post_copy`, `k_usb4_wait_and_sum`, `k_usb4_wait_hc_combine_norm_q8`) communicate through a pinned coherent host ring with a dedicated CPU progress thread and GPU-side monotonic sequence counters, allowing full-model **HIP Graph capture & replay** across nodes with fused AllReduce + residual/HC combine + RMSNorm + Q8 quantization.
+- **Deterministic Wire Precision**: Default BF16 wire compression cuts USB4 traffic in half while rounding both local and peer terms identically (`bf16(r0) + bf16(r1) == bf16(r1) + bf16(r0)`) so both nodes stay bit-identical on every layer (including MoE routers and GDN recurrent states). Pass `--usb4-f32` for exact FP32 wire AllReduce.
+- **Host-Direct Model Sync (`--usb4-sync`)**: If Node 1 does not have the model file yet, Node 0 streams it host-to-host directly across all USB4 channels before loading (using `POSIX_FADV_DONTNEED` so OS page cache is not polluted).
+- **Full Engine Feature Support**: Works with `--server` (OpenAI API + Web Dashboard + multi-turn prefix caching), `--tp-split auto` (exchanges peer free VRAM automatically for mixed-RAM/VRAM pairs), `--spec` (MTP/DFlash2/N-gram on coordinator), `--ppl`, and `--bench`.
+
+### Option A — Linux 7.2+ Native `/dev/tbstream*` (Fastest, Recommended for Dual-USB4)
+
+1. Plug 1 or 2 USB4/TB4 cables directly between Node 0 and Node 1, then run on **both machines**:
+   ```bash
+   sudo ./scripts/usb4-setup.sh --tbstream --streams 2 --group render
+   # Optional: persist across reboots with --install-service
+   ```
+2. Launch **Node 1 (Worker)** and **Node 0 (Coordinator + Server)** — or use `./scripts/usb4-pair.sh` to launch both in one command:
+   ```bash
+   # On Node 1 (Worker — headless):
+   ./build/rocmfpx-engine \
+     -m /path/to/model.safetensors \
+     --devices 0 --worker \
+     --dist-master <NODE0_LAN_IP>:29500 \
+     --usb4 auto --usb4-sync
+
+   # On Node 0 (Coordinator + OpenAI Server + Web Dashboard):
+   ./build/rocmfpx-engine \
+     -m /path/to/model.safetensors \
+     --devices 0 --dist-rank 0 --dist-world 2 \
+     --dist-master <NODE0_LAN_IP>:29500 \
+     --usb4 auto --usb4-sync \
+     --ctx 32768 --server --host 0.0.0.0 --port 8095
+   ```
+   Or launch both nodes from Node 0 over SSH with one command:
+   ```bash
+   ./scripts/usb4-pair.sh \
+     --peer user@node1 --master <NODE0_LAN_IP>:29500 \
+     -m /path/to/model.safetensors --usb4 auto --sync \
+     -- --ctx 32768 --server --host 0.0.0.0 --port 8095
+   ```
+
+### Option B — Linux 6.x Dual IP-over-USB4 (`thunderbolt0`/`thunderbolt1`) or LAN TCP Fallback
+
+1. On **Node 0** and **Node 1**, configure the `thunderbolt0`/`thunderbolt1` point-to-point links:
+   ```bash
+   # Node 0:
+   sudo ./scripts/usb4-setup.sh --net node0
+   # Node 1:
+   sudo ./scripts/usb4-setup.sh --net node1
+   ```
+2. Launch across **2 USB4 cables** (`10.250.0.1` + `10.250.1.1`) or **1 cable / LAN** (`--usb4 tcp:4`):
+   ```bash
+   # Node 1 (Worker):
+   ./build/rocmfpx-engine -m /path/to/model.safetensors --devices 0 --worker \
+     --dist-master 10.250.0.1:29500 --usb4 10.250.0.1:29600,10.250.1.1:29600
+
+   # Node 0 (Coordinator + Server):
+   ./build/rocmfpx-engine -m /path/to/model.safetensors --devices 0 --dist-rank 0 \
+     --dist-master 10.250.0.1:29500 --usb4 10.250.0.1:29600,10.250.1.1:29600 \
+     --ctx 32768 --server --host 0.0.0.0 --port 8095
+   ```
+
+### Dual-USB4 CLI Flags Summary
+
+| Flag | Description |
+|---|---|
+| `--usb4 <spec>` | `auto` (`/dev/tbstream*`), explicit `/dev/tbstream0,...`, `tcp[:N]`, or dual IP endpoints `ip0:p0,ip1:p1` |
+| `--dist-master <host:port>` | Control-plane address of Rank 0 (e.g. `192.168.1.10:29500` or `10.250.0.1:29500`) |
+| `--dist-rank <0\|1>` / `--dist-world <N>` | Global distributed rank (`0` = coordinator, `1` = worker) and world size (`2`) |
+| `--worker` | Shorthand for `--dist-rank 1 --dist-world 2` (runs headless worker RPC loop) |
+| `--usb4-sync` | Streams missing model file from Node 0 -> Node 1 host-direct across USB4 before loading |
+| `--usb4-f32` | Sends full FP32 activations over USB4 instead of default BF16-wire compression |
+| `--usb4-ring-mb <N>` | Per-slot coherent host ring buffer size in MiB (default `32`) |
 
 ---
 
@@ -500,7 +582,7 @@ Native pre-swizzled `rocmfpx_v1` `.safetensors` (`Qwen3.8-Flash-Next-Q2_0_ROCME8
 - **Pre-Swizzled `.safetensors` (`rocmfpx_v1`) vs `.gguf` Load Time (82.70 GiB, 2× TP)**: **`18.01 s`** vs **`47.22 s`** (**`2.62×` faster startup**, **29.2 s saved** per launch; warm OS cache **`~10 s`**).
 - **Quality (`WikiText-2` PPL, 32 chunks / 8,192 scored tokens, multi-GPU TP exact FP64 cross-entropy)**: **`11.1498 ± 0.3506`** (`28.9 s` total; pure 2.25-bit `Q2_0_ROCME8` — exact BF16 KLD requires streaming the 330 GiB BF16 reference from NVMe and is pending).
 - **Live OpenAI Server (`ctx=32768`, `F16` KV, Hybrid DFlash2 `B=8`)**: Verified **`119.00 tok/s`** warm steady-state decode over `/v1/chat/completions` (`68.3 ms` prefill) alongside the live Web Dashboard (`/`).
-- **Self-Test & Kernel Parity**: All 9 GPU self-tests pass (`test-rocmfpx-engine`, including `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA, `[TEST 8]` DFlash2 kernels, and `[TEST 9]` asymmetric TP MoE split + bit-exact `AMD_TILE16_SWIZ` dim-0 & dim-1 slicing).
+- **Self-Test & Kernel Parity**: All 10 GPU self-tests pass (`test-rocmfpx-engine`, including `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA, `[TEST 8]` DFlash2 kernels, `[TEST 9]` asymmetric TP MoE split + bit-exact `AMD_TILE16_SWIZ` dim-0 & dim-1 slicing, and `[TEST 10]` Dual-USB4 4-stream nonce pairing + F32/BF16 AllReduce + 10× HIP Graph replay + fused HC-Norm-Q8 + 4 MiB host-direct CRC sync).
 
 ---
 
@@ -520,7 +602,8 @@ include/rocmfpx/
   json.hpp                   # Zero-dependency RFC-8259 JSON parser & serializer
   gguf.hpp                   # Unified GGUF v3 + Native ROCmFPX .safetensors + HF .safetensors loader
   memory.hpp                 # 3-tier VRAM / Pinned Host RAM / NVMe SSD LRU + UMA APU manager
-  comm.hpp                   # RCCL + PCIe-P2P multi-GPU communicator
+  comm.hpp                   # RCCL + PCIe-P2P + Dual-USB4 multi-node communicator
+  usb4.hpp                   # Dual-USB4 /dev/tbstream* & multi-stream TCP coherent-ring transport + control plane
   kernels.hpp                # Multi-arch HIP kernel workspace & launcher declarations
   speculative.hpp            # 7-mode speculative decoding coordinator
   engine.hpp                 # Core inference engine & rank state
@@ -529,15 +612,18 @@ include/rocmfpx/
 src/
   gguf.cpp                   # GGUF v3 + rocmfpx_v1 .safetensors + HF safetensors/tokenizer loader
   memory.cpp                 # Zero-preswizzle direct DMA loader + Tile-16 preswizzler + TP sharding
-  comm.cpp                   # RCCL AllReduce / AllGather / ReduceScatter + P2P setup
-  kernels.hip                # Multi-arch AMD HIP kernels (RDNA2 sdot4, RDNA3/3.5 sudot4, RDNA4 WMMA)
+  comm.cpp                   # RCCL AllReduce / AllGather / ReduceScatter + P2P + Dual-USB4 integration
+  usb4.cpp                   # Dual-USB4 /dev/tbstream* + TCP striped transport, coherent ring, host-direct sync, control RPC
+  kernels.hip                # Multi-arch AMD HIP kernels (RDNA2 sdot4, RDNA3/3.5 sudot4, RDNA4 WMMA, USB4 collectives)
   speculative.cpp            # Exact lossless speculative verification (greedy & T > 0)
   engine.cpp                 # Forward execution, 2-GPU HIP Graph capture, MTP, PPL, benchmarks
   server.cpp                 # POSIX HTTP/1.1 + SSE server, GPU telemetry, HF downloader, upload & quantizer jobs
   quantize.cpp               # Standalone rocmfpx-quantize CLI (GGUF/BF16 -> pre-swizzled .safetensors)
   cli.cpp                    # CLI entrypoint
-  tests.cpp                  # 9-test GPU verification suite (incl. ROCME8/FP2/FP6, DFlash2, asymmetric TP)
+  tests.cpp                  # 10-test GPU verification suite (incl. ROCME8/FP2/FP6, DFlash2, asymmetric TP, Dual-USB4)
 scripts/
+  usb4-setup.sh              # Configure Linux 7.2+ thunderbolt_stream (/dev/tbstream*) or Linux 6.x USB4 IP links
+  usb4-pair.sh               # 2-node SSH pair launcher for Dual-USB4 distributed TP=2
   run_humaneval_plus.py      # Official EvalPlus HumanEval / HumanEval+ runner
   test_long_context.py       # Long-context Needle-in-a-Haystack harness
 start-qwen38.sh              # Qwen3.8-Flash-Next 2x R9700 pre-swizzled .safetensors + DFlash2 launcher

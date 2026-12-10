@@ -41,6 +41,7 @@ endif()
 add_library(rocmfpx_core STATIC
     src/gguf.cpp
     src/memory.cpp
+    src/usb4.cpp
     src/comm.cpp
     src/kernels.hip
     src/speculative.cpp

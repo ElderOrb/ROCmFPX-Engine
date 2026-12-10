@@ -822,9 +822,10 @@ bool MemoryManager::load_tensor(const GgufFile & file,
                                 DeviceTensor & out,
                                 int64_t custom_off,
                                 int64_t custom_len) {
+    const int dev_idx = (rank >= 0 && rank < (int) policy_.device_ids.size()) ? rank : 0;
     out = DeviceTensor{};
     out.type         = ti.type;
-    out.device_id    = policy_.device_ids[rank];
+    out.device_id    = policy_.device_ids[dev_idx];
     out.file_off     = ti.abs_offset;
     out.has_hadamard = file.config().hadamard_weights.count(ti.name) > 0;
     out.tensor_scale = 1.0f;
@@ -1126,7 +1127,7 @@ bool MemoryManager::load_tensor(const GgufFile & file,
     out.nbytes = slice_bytes;
 
     // Tier selection: Tier 0 VRAM vs Tier 1 Pinned Host RAM overflow.
-    const bool over_vram = (stats_.vram_bytes_per_gpu[rank] + slice_bytes > vram_limit_per_gpu_[rank]);
+    const bool over_vram = (stats_.vram_bytes_per_gpu[dev_idx] + slice_bytes > vram_limit_per_gpu_[dev_idx]);
     if (force_host_ram || (over_vram && policy_.ram_offload_mb > 0)) {
         void * hp = alloc_pinned(slice_bytes);
         if (!hp) return false;
@@ -1162,9 +1163,10 @@ bool MemoryManager::load_tensor_ranges(const GgufFile & file,
                                        bool allow_preswizzle,
                                        bool force_host_ram,
                                        DeviceTensor & out) {
+    const int dev_idx = (rank >= 0 && rank < (int) policy_.device_ids.size()) ? rank : 0;
     out = DeviceTensor{};
     out.type         = ti.type;
-    out.device_id    = policy_.device_ids[rank];
+    out.device_id    = policy_.device_ids[dev_idx];
     out.file_off     = ti.abs_offset;
     out.has_hadamard = file.config().hadamard_weights.count(ti.name) > 0;
     out.tensor_scale = 1.0f;
@@ -1374,7 +1376,7 @@ bool MemoryManager::load_tensor_ranges(const GgufFile & file,
     }
 
     out.nbytes = slice_bytes;
-    const bool over_vram = (stats_.vram_bytes_per_gpu[rank] + slice_bytes > vram_limit_per_gpu_[rank]);
+    const bool over_vram = (stats_.vram_bytes_per_gpu[dev_idx] + slice_bytes > vram_limit_per_gpu_[dev_idx]);
     if (force_host_ram || (over_vram && policy_.ram_offload_mb > 0)) {
         void * hp = alloc_pinned(slice_bytes);
         if (!hp) return false;

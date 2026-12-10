@@ -3,8 +3,11 @@
 #include "rocmfpx/kernels.hpp"
 #include "rocmfpx/memory.hpp"
 #include "rocmfpx/speculative.hpp"
+#include "rocmfpx/usb4.hpp"
 
 #include <hip/hip_runtime.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -12,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <vector>
 
 using namespace rocmfpx;
@@ -981,6 +985,222 @@ bool test_asymmetric_tp_slicing() {
     return ok;
 }
 
+bool test_usb4_transport_and_hip_graph(int dev_id) {
+    std::printf("[TEST 10] Dual-USB4 4-Stream Nonce Pairing + F32/BF16 AllReduce + 10x HIP Graph Replay + Fused HC-Q8 + Host Sync on GPU[%d]\n", dev_id);
+    (void) hipSetDevice(dev_id);
+
+    // Create 4 duplex socketpairs emulating 4 /dev/tbstream* channels (2 USB4 cables x 2 streams).
+    std::vector<int> fds0, fds1_raw;
+    for (int i = 0; i < 4; ++i) {
+        int sv[2] = { -1, -1 };
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+            std::printf("  socketpair failed | FAIL\n");
+            return false;
+        }
+        fds0.push_back(sv[0]);
+        fds1_raw.push_back(sv[1]);
+    }
+    // Scramble Rank 1's fd order to verify automatic cable/stream nonce reordering!
+    std::vector<int> fds1 = { fds1_raw[3], fds1_raw[1], fds1_raw[2], fds1_raw[0] };
+
+    Usb4Channel ch0, ch1;
+    std::string err0, err1;
+    const uint64_t nonce = 0x55534234DEADBEEFull;
+    bool init0_ok = false, init1_ok = false;
+    std::thread t0([&]() { init0_ok = ch0.init_fds(fds0, false, dev_id, 0, 2ull * 1024 * 1024, 10000, nonce, err0); });
+    std::thread t1([&]() { init1_ok = ch1.init_fds(fds1, false, dev_id, 1, 2ull * 1024 * 1024, 10000, nonce, err1); });
+    t0.join();
+    t1.join();
+    if (!init0_ok || !init1_ok) {
+        std::printf("  init/pair failed: r0='%s' r1='%s' | FAIL\n", err0.c_str(), err1.c_str());
+        return false;
+    }
+
+    hipStream_t st0 = nullptr, st1 = nullptr;
+    (void) hipStreamCreateWithFlags(&st0, hipStreamNonBlocking);
+    (void) hipStreamCreateWithFlags(&st1, hipStreamNonBlocking);
+
+    const size_t N = 16384;
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+    std::vector<float> a0(N), a1(N), o0(N), o1(N);
+    for (size_t i = 0; i < N; ++i) { a0[i] = nd(rng); a1[i] = nd(rng); }
+
+    float * d0 = nullptr, * d1 = nullptr;
+    (void) hipMalloc(&d0, N * sizeof(float));
+    (void) hipMalloc(&d1, N * sizeof(float));
+
+    // (a) Full FP32 AllReduce (bit-exact F32 sum across 4 striped channels)
+    (void) hipMemcpy(d0, a0.data(), N * 4, hipMemcpyHostToDevice);
+    (void) hipMemcpy(d1, a1.data(), N * 4, hipMemcpyHostToDevice);
+    bool ar_ok = ch0.all_reduce_sum(d0, N, Usb4Dtype::F32, /*compress_bf16=*/false, st0) &&
+                 ch1.all_reduce_sum(d1, N, Usb4Dtype::F32, /*compress_bf16=*/false, st1);
+    (void) hipStreamSynchronize(st0);
+    (void) hipStreamSynchronize(st1);
+    (void) hipMemcpy(o0.data(), d0, N * 4, hipMemcpyDeviceToHost);
+    (void) hipMemcpy(o1.data(), d1, N * 4, hipMemcpyDeviceToHost);
+    double max_f32_err = 0.0;
+    for (size_t i = 0; i < N; ++i) {
+        const float ref = a0[i] + a1[i];
+        max_f32_err = std::max(max_f32_err, (double) std::abs(o0[i] - ref));
+        max_f32_err = std::max(max_f32_err, (double) std::abs(o1[i] - ref));
+    }
+
+    // (b) BF16-wire AllReduce (verifies 100% bit-identical output on Rank 0 & Rank 1 + low rel error!)
+    (void) hipMemcpy(d0, a0.data(), N * 4, hipMemcpyHostToDevice);
+    (void) hipMemcpy(d1, a1.data(), N * 4, hipMemcpyHostToDevice);
+    ar_ok &= ch0.all_reduce_sum(d0, N, Usb4Dtype::F32, /*compress_bf16=*/true, st0) &&
+             ch1.all_reduce_sum(d1, N, Usb4Dtype::F32, /*compress_bf16=*/true, st1);
+    (void) hipStreamSynchronize(st0);
+    (void) hipStreamSynchronize(st1);
+    (void) hipMemcpy(o0.data(), d0, N * 4, hipMemcpyDeviceToHost);
+    (void) hipMemcpy(o1.data(), d1, N * 4, hipMemcpyDeviceToHost);
+    const bool bf16_ranks_bit_exact = (std::memcmp(o0.data(), o1.data(), N * 4) == 0);
+    double bf16_num = 0.0, bf16_den = 0.0;
+    for (size_t i = 0; i < N; ++i) {
+        const double ref = (double) a0[i] + (double) a1[i];
+        const double df  = (double) o0[i] - ref;
+        bf16_num += df * df;
+        bf16_den += ref * ref;
+    }
+    const double bf16_rel = std::sqrt(bf16_num / std::max(bf16_den, 1e-12));
+
+    // (c) HIP Graph capture + 10x replay with changing vectors each step!
+    const size_t G_N = 2048;
+    hipGraph_t g0 = nullptr, g1 = nullptr;
+    hipGraphExec_t ge0 = nullptr, ge1 = nullptr;
+    bool graph_ok = true;
+    graph_ok &= (hipStreamBeginCapture(st0, hipStreamCaptureModeRelaxed) == hipSuccess);
+    graph_ok &= ch0.all_reduce_sum(d0, G_N, Usb4Dtype::F32, false, st0);
+    graph_ok &= (hipStreamEndCapture(st0, &g0) == hipSuccess && g0 != nullptr);
+    graph_ok &= (hipGraphInstantiate(&ge0, g0, nullptr, nullptr, 0) == hipSuccess && ge0 != nullptr);
+
+    graph_ok &= (hipStreamBeginCapture(st1, hipStreamCaptureModeRelaxed) == hipSuccess);
+    graph_ok &= ch1.all_reduce_sum(d1, G_N, Usb4Dtype::F32, false, st1);
+    graph_ok &= (hipStreamEndCapture(st1, &g1) == hipSuccess && g1 != nullptr);
+    graph_ok &= (hipGraphInstantiate(&ge1, g1, nullptr, nullptr, 0) == hipSuccess && ge1 != nullptr);
+
+    double graph_max_err = 0.0;
+    for (int rep = 0; rep < 10 && graph_ok; ++rep) {
+        std::vector<float> r0(G_N), r1(G_N), y0(G_N), y1(G_N);
+        for (size_t i = 0; i < G_N; ++i) {
+            r0[i] = (float) (rep + 1) * 0.25f + (float) (i % 97) * 0.01f;
+            r1[i] = -(float) (rep + 2) * 0.125f + (float) (i % 53) * 0.03f;
+        }
+        (void) hipMemcpyAsync(d0, r0.data(), G_N * 4, hipMemcpyHostToDevice, st0);
+        (void) hipMemcpyAsync(d1, r1.data(), G_N * 4, hipMemcpyHostToDevice, st1);
+        graph_ok &= (hipGraphLaunch(ge0, st0) == hipSuccess);
+        graph_ok &= (hipGraphLaunch(ge1, st1) == hipSuccess);
+        (void) hipStreamSynchronize(st0);
+        (void) hipStreamSynchronize(st1);
+        (void) hipMemcpy(y0.data(), d0, G_N * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(y1.data(), d1, G_N * 4, hipMemcpyDeviceToHost);
+        for (size_t i = 0; i < G_N; ++i) {
+            const float ref = r0[i] + r1[i];
+            graph_max_err = std::max(graph_max_err, (double) std::abs(y0[i] - ref));
+            graph_max_err = std::max(graph_max_err, (double) std::abs(y1[i] - ref));
+        }
+    }
+    if (ge0) (void) hipGraphExecDestroy(ge0);
+    if (ge1) (void) hipGraphExecDestroy(ge1);
+    if (g0)  (void) hipGraphDestroy(g0);
+    if (g1)  (void) hipGraphDestroy(g1);
+
+    // (d) Fused AllReduce + HC Combine + RMSNorm + Q8 quantization parity vs CPU ref!
+    const int T = 4, D = 256, HC = 4;
+    const float eps = 1e-6f;
+    KernelContext kctx0, kctx1;
+    bool fused_ok = kctx0.init(dev_id, 4ull * 1024 * 1024, 4ull * 1024 * 1024, st0) &&
+                    kctx1.init(dev_id, 4ull * 1024 * 1024, 4ull * 1024 * 1024, st1);
+    std::vector<float> h_res((size_t) T * HC * D), h_inj((size_t) T * HC), h_wn((size_t) HC * D);
+    std::vector<float> h_p0((size_t) T * D), h_p1((size_t) T * D);
+    for (auto & v : h_res) v = nd(rng);
+    for (auto & v : h_inj) v = nd(rng);
+    for (auto & v : h_wn)  v = 0.5f + std::abs(nd(rng));
+    for (auto & v : h_p0)  v = nd(rng);
+    for (auto & v : h_p1)  v = nd(rng);
+
+    float * d_res0 = nullptr, * d_res1 = nullptr, * d_inj = nullptr, * d_wn = nullptr, * d_xn0 = nullptr, * d_xn1 = nullptr;
+    (void) hipMalloc(&d_res0, h_res.size() * 4); (void) hipMalloc(&d_res1, h_res.size() * 4);
+    (void) hipMalloc(&d_inj,  h_inj.size() * 4); (void) hipMalloc(&d_wn,   h_wn.size() * 4);
+    (void) hipMalloc(&d_xn0,  h_res.size() * 4); (void) hipMalloc(&d_xn1,  h_res.size() * 4);
+    (void) hipMemcpy(d_res0, h_res.data(), h_res.size() * 4, hipMemcpyHostToDevice);
+    (void) hipMemcpy(d_res1, h_res.data(), h_res.size() * 4, hipMemcpyHostToDevice);
+    (void) hipMemcpy(d_inj,  h_inj.data(), h_inj.size() * 4, hipMemcpyHostToDevice);
+    (void) hipMemcpy(d_wn,   h_wn.data(),  h_wn.size()  * 4, hipMemcpyHostToDevice);
+    (void) hipMemcpy(d0,     h_p0.data(),  h_p0.size()  * 4, hipMemcpyHostToDevice);
+    (void) hipMemcpy(d1,     h_p1.data(),  h_p1.size()  * 4, hipMemcpyHostToDevice);
+
+    fused_ok &= ch0.fused_hc_combine_norm_q8(&kctx0, d0, d_res0, d_inj, d_wn, d_xn0, T, D, HC, eps, false, st0);
+    fused_ok &= ch1.fused_hc_combine_norm_q8(&kctx1, d1, d_res1, d_inj, d_wn, d_xn1, T, D, HC, eps, false, st1);
+    (void) hipStreamSynchronize(st0);
+    (void) hipStreamSynchronize(st1);
+
+    std::vector<float> g_res0(h_res.size()), g_res1(h_res.size()), g_xn0(h_res.size()), g_xn1(h_res.size());
+    (void) hipMemcpy(g_res0.data(), d_res0, h_res.size() * 4, hipMemcpyDeviceToHost);
+    (void) hipMemcpy(g_res1.data(), d_res1, h_res.size() * 4, hipMemcpyDeviceToHost);
+    (void) hipMemcpy(g_xn0.data(),  d_xn0,  h_res.size() * 4, hipMemcpyDeviceToHost);
+    (void) hipMemcpy(g_xn1.data(),  d_xn1,  h_res.size() * 4, hipMemcpyDeviceToHost);
+
+    double fused_max_err = 0.0;
+    for (int tok = 0; tok < T; ++tok) {
+        for (int c = 0; c < HC; ++c) {
+            const float w_inj = 2.0f / (1.0f + std::exp(-h_inj[(size_t) (tok * HC + c)]));
+            double ss = 0.0;
+            std::vector<float> u((size_t) D);
+            for (int i = 0; i < D; ++i) {
+                const size_t idx = (size_t) ((tok * HC + c) * D + i);
+                u[(size_t) i] = h_res[idx] + (h_p0[(size_t) (tok * D + i)] + h_p1[(size_t) (tok * D + i)]) * w_inj;
+                ss += (double) u[(size_t) i] * (double) u[(size_t) i];
+                fused_max_err = std::max(fused_max_err, (double) std::abs(g_res0[idx] - u[(size_t) i]));
+                fused_max_err = std::max(fused_max_err, (double) std::abs(g_res1[idx] - u[(size_t) i]));
+            }
+            const float inv = 1.0f / std::sqrt((float) (ss / (double) D) + eps);
+            for (int i = 0; i < D; ++i) {
+                const size_t idx = (size_t) ((tok * HC + c) * D + i);
+                const float ref_xn = u[(size_t) i] * inv * h_wn[(size_t) (c * D + i)];
+                fused_max_err = std::max(fused_max_err, (double) std::abs(g_xn0[idx] - ref_xn));
+                fused_max_err = std::max(fused_max_err, (double) std::abs(g_xn1[idx] - ref_xn));
+            }
+        }
+    }
+
+    // (e) Host-direct bulk send/recv + CRC-32C after GPU collectives (verifies clean quiesce!)
+    const size_t bulk_n = 4ull * 1024 * 1024;
+    std::vector<uint8_t> h_tx(bulk_n), h_rx(bulk_n, 0);
+    for (size_t i = 0; i < bulk_n; ++i) h_tx[i] = (uint8_t) ((i * 1315423911u) >> 24);
+    bool hs_ok = false, hr_ok = false;
+    std::thread hts([&]() { hs_ok = ch0.host_send(h_tx.data(), bulk_n, err0); });
+    std::thread htr([&]() { hr_ok = ch1.host_recv(h_rx.data(), bulk_n, err1); });
+    hts.join();
+    htr.join();
+    const bool bulk_exact = hs_ok && hr_ok &&
+                            (usb4_crc32c(h_tx.data(), bulk_n) == usb4_crc32c(h_rx.data(), bulk_n)) &&
+                            (std::memcmp(h_tx.data(), h_rx.data(), bulk_n) == 0);
+
+    // Clean shutdown (goodbye barrier on both ranks concurrently!)
+    std::thread sd0([&]() { ch0.shutdown(); });
+    std::thread sd1([&]() { ch1.shutdown(); });
+    sd0.join();
+    sd1.join();
+
+    (void) hipFree(d0); (void) hipFree(d1);
+    (void) hipFree(d_res0); (void) hipFree(d_res1);
+    (void) hipFree(d_inj);  (void) hipFree(d_wn);
+    (void) hipFree(d_xn0);  (void) hipFree(d_xn1);
+    kctx0.destroy();
+    kctx1.destroy();
+    (void) hipStreamDestroy(st0);
+    (void) hipStreamDestroy(st1);
+
+    const bool ok = ar_ok && (max_f32_err < 1e-5) && bf16_ranks_bit_exact && (bf16_rel < 5e-3) &&
+                    graph_ok && (graph_max_err < 1e-5) && fused_ok && (fused_max_err < 1e-4) && bulk_exact;
+    std::printf("  F32_AR=%.1e | BF16_AR=%.2e (r0==r1:%s) | Graph10x=%.1e | FusedHC=%.1e | Host4MB=%s | %s\n",
+                max_f32_err, bf16_rel, bf16_ranks_bit_exact ? "EXACT" : "DIFF",
+                graph_max_err, fused_max_err, bulk_exact ? "CRC-OK" : "FAIL", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -998,6 +1218,7 @@ int main() {
     ok &= test_q8_kv_and_batched_splitkv_parity(test_dev);
     ok &= test_dflash2_kernels_parity(test_dev);
     ok &= test_asymmetric_tp_slicing();
+    ok &= test_usb4_transport_and_hip_graph(test_dev);
     std::printf("\n=== ROCmFPX Engine Self-Test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

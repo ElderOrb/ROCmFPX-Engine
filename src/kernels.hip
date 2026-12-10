@@ -1,4 +1,5 @@
 #include "rocmfpx/kernels.hpp"
+#include "rocmfpx/usb4.hpp"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -15169,6 +15170,348 @@ void launch_topk_f32(const float * logits, int32_t * out_ids, float * out_vals,
     } else {
         hipLaunchKernelGGL(k_topk_f32_part,  dim3(1u, (uint32_t) n_slots), dim3(256), 0, stream,
                            logits, out_vals, out_ids, vocab_size, K, 1);
+    }
+}
+
+// =============================================================================
+// Dual-USB4 Coherent-Ring GPU Collectives (100% HIP-Graph Capturable!)
+// =============================================================================
+
+namespace {
+
+__device__ __forceinline__ float dev_usb4_bf16_to_f32(uint16_t b) {
+    return __uint_as_float(((uint32_t) b) << 16);
+}
+
+__device__ __forceinline__ void dev_usb4_wait_block(Usb4HostCtl * ctl, Usb4DevState * st,
+                                                    uint64_t target_seq, uint64_t timeout_ticks) {
+    if (blockIdx.x == 0 && blockIdx.y == 0) {
+        if (threadIdx.x == 0) {
+            const uint64_t t0 = (uint64_t) wall_clock64();
+            for (;;) {
+                if (__hip_atomic_load(&ctl->rx_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) >= target_seq) {
+                    break;
+                }
+                if (__hip_atomic_load(&ctl->abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0ull) {
+                    st->error = 1u;
+                    break;
+                }
+                if (timeout_ticks > 0ull && ((uint64_t) wall_clock64() - t0) > timeout_ticks) {
+                    __hip_atomic_store(&ctl->gpu_timeout, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    st->error = 2u;
+                    break;
+                }
+                __builtin_amdgcn_s_sleep(1);
+            }
+            __hip_atomic_store(&st->gate, target_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    } else if (threadIdx.x == 0) {
+        while (__hip_atomic_load(&st->gate, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < target_seq) {
+            __builtin_amdgcn_s_sleep(1);
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+}
+
+template <bool f32_to_bf16>
+__global__ void k_usb4_post_copy(const void * __restrict__ src_dev,
+                                 Usb4HostCtl * __restrict__ ctl,
+                                 Usb4DevState * __restrict__ st,
+                                 uint8_t * __restrict__ tx_ring,
+                                 size_t slot_stride,
+                                 size_t wire_bytes,
+                                 uint32_t op_kind) {
+    const uint64_t next_seq = st->seq + 1ull;
+    const size_t   slot     = (size_t) (next_seq & 1ull);
+    uint8_t *      dst      = tx_ring + slot * slot_stride;
+
+    const size_t tid    = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+
+    if (src_dev != nullptr && wire_bytes > 0) {
+        if constexpr (f32_to_bf16) {
+            const float *    sp = (const float *) src_dev;
+            uint16_t *       dp = (uint16_t *) dst;
+            const size_t     n  = wire_bytes / 2;
+            const size_t     n2 = n / 2;
+            uint32_t *       dp2 = (uint32_t *) dst;
+            for (size_t i = tid; i < n2; i += stride) {
+                const uint16_t b0 = dev_f32_to_bf16_bits(sp[2 * i + 0]);
+                const uint16_t b1 = dev_f32_to_bf16_bits(sp[2 * i + 1]);
+                dp2[i] = (uint32_t) b0 | ((uint32_t) b1 << 16);
+            }
+            if ((n & 1ull) && tid == 0) {
+                dp[n - 1] = dev_f32_to_bf16_bits(sp[n - 1]);
+            }
+        } else {
+            const size_t n16 = wire_bytes / 16;
+            const uint4 * sp4 = (const uint4 *) src_dev;
+            uint4 *       dp4 = (uint4 *) dst;
+            for (size_t i = tid; i < n16; i += stride) {
+                dp4[i] = sp4[i];
+            }
+            const size_t tail_off = n16 * 16;
+            const uint8_t * sp1 = (const uint8_t *) src_dev;
+            for (size_t i = tail_off + tid; i < wire_bytes; i += stride) {
+                dst[i] = sp1[i];
+            }
+        }
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const uint32_t done = atomicAdd(&st->blocks_done, 1u) + 1u;
+        if (done == gridDim.x) {
+            st->blocks_done = 0u;
+            st->seq         = next_seq;
+            __hip_atomic_store(&ctl->op_bytes[slot], (uint64_t) wire_bytes, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&ctl->op_kind[slot],  (uint64_t) op_kind,    __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&ctl->tx_seq, next_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+template <int mode>
+__global__ void k_usb4_wait_and_sum(void * __restrict__ dst_dev,
+                                    const void * __restrict__ local_dev,
+                                    Usb4HostCtl * __restrict__ ctl,
+                                    Usb4DevState * __restrict__ st,
+                                    const uint8_t * __restrict__ rx_ring,
+                                    size_t slot_stride,
+                                    size_t count,
+                                    uint64_t timeout_ticks) {
+    // mode: 0 = F32 + F32 -> F32, 1 = F32 + BF16_wire -> F32, 2 = BF16 + BF16 -> BF16, 3 = F16 + F16 -> F16
+    const uint64_t seq  = st->seq;
+    const size_t   slot = (size_t) (seq & 1ull);
+    dev_usb4_wait_block(ctl, st, seq, timeout_ticks);
+
+    const uint8_t * peer = rx_ring + slot * slot_stride;
+    const size_t    tid    = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t    stride = (size_t) gridDim.x * blockDim.x;
+
+    if constexpr (mode == 0) {
+        const float * lp = (const float *) local_dev;
+        const float * pp = (const float *) peer;
+        float *       op = (float *) dst_dev;
+        for (size_t i = tid; i < count; i += stride) {
+            op[i] = lp[i] + pp[i];
+        }
+    } else if constexpr (mode == 1) {
+        const float *    lp = (const float *) local_dev;
+        const uint16_t * pp = (const uint16_t *) peer;
+        float *          op = (float *) dst_dev;
+        for (size_t i = tid; i < count; i += stride) {
+            // Round local operand to BF16 too so bf16(r0)+bf16(r1) == bf16(r1)+bf16(r0) bit-exact on both nodes!
+            const float lv = dev_usb4_bf16_to_f32(dev_f32_to_bf16_bits(lp[i]));
+            op[i] = lv + dev_usb4_bf16_to_f32(pp[i]);
+        }
+    } else if constexpr (mode == 2) {
+        const uint16_t * lp = (const uint16_t *) local_dev;
+        const uint16_t * pp = (const uint16_t *) peer;
+        uint16_t *       op = (uint16_t *) dst_dev;
+        for (size_t i = tid; i < count; i += stride) {
+            op[i] = dev_f32_to_bf16_bits(dev_usb4_bf16_to_f32(lp[i]) + dev_usb4_bf16_to_f32(pp[i]));
+        }
+    } else {
+        const __half * lp = (const __half *) local_dev;
+        const __half * pp = (const __half *) peer;
+        __half *       op = (__half *) dst_dev;
+        for (size_t i = tid; i < count; i += stride) {
+            op[i] = __float2half(__half2float(lp[i]) + __half2float(pp[i]));
+        }
+    }
+}
+
+__global__ void k_usb4_wait_and_copy(void * __restrict__ dst_dev,
+                                     Usb4HostCtl * __restrict__ ctl,
+                                     Usb4DevState * __restrict__ st,
+                                     const uint8_t * __restrict__ rx_ring,
+                                     size_t slot_stride,
+                                     size_t nbytes,
+                                     uint64_t timeout_ticks) {
+    const uint64_t seq  = st->seq;
+    const size_t   slot = (size_t) (seq & 1ull);
+    dev_usb4_wait_block(ctl, st, seq, timeout_ticks);
+    if (!dst_dev || nbytes == 0) return;
+
+    const uint8_t * peer   = rx_ring + slot * slot_stride;
+    const size_t    tid    = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t    stride = (size_t) gridDim.x * blockDim.x;
+    const size_t    n16    = nbytes / 16;
+    const uint4 *   sp4    = (const uint4 *) peer;
+    uint4 *         dp4    = (uint4 *) dst_dev;
+    for (size_t i = tid; i < n16; i += stride) {
+        dp4[i] = sp4[i];
+    }
+    const size_t tail = n16 * 16;
+    uint8_t * dp1 = (uint8_t *) dst_dev;
+    for (size_t i = tail + tid; i < nbytes; i += stride) {
+        dp1[i] = peer[i];
+    }
+}
+
+template <bool do_norm, bool wire_bf16>
+__global__ void k_usb4_wait_hc_combine_norm_q8(const float * __restrict__ local_proj,
+                                               Usb4HostCtl * __restrict__ ctl,
+                                               Usb4DevState * __restrict__ st,
+                                               const uint8_t * __restrict__ rx_ring,
+                                               size_t slot_stride,
+                                               float * __restrict__ res_hc,
+                                               const float * __restrict__ inject,
+                                               const float * __restrict__ w_next_norm,
+                                               float * __restrict__ next_xn,
+                                               int32_t * __restrict__ q8_qs,
+                                               float * __restrict__ q8_d,
+                                               int64_t d_model, int hc, float eps,
+                                               uint64_t timeout_ticks) {
+    const uint64_t seq  = st->seq;
+    const size_t   slot = (size_t) (seq & 1ull);
+    dev_usb4_wait_block(ctl, st, seq, timeout_ticks);
+
+    const uint8_t * peer_base = rx_ring + slot * slot_stride;
+    const int64_t   tok       = blockIdx.y;
+    const int64_t   c         = blockIdx.x;
+    const int64_t   row_off   = (tok * hc + c) * d_model;
+    float *         rt        = res_hc + row_off;
+    const float *   loc_row   = local_proj + tok * d_model;
+    const int64_t   nblk      = d_model / 32;
+    const int       nw        = blockDim.x >> 5;
+    const int       warp      = threadIdx.x >> 5;
+    const int       lane      = threadIdx.x & 31;
+    const float     w_inj     = inject ? (2.0f / (1.0f + __expf(-inject[tok * hc + c]))) : 1.0f;
+
+    float s = 0.0f;
+    for (int64_t b = warp; b < nblk; b += nw) {
+        const int64_t i = b * 32 + lane;
+        const float lv = wire_bf16
+                             ? dev_usb4_bf16_to_f32(dev_f32_to_bf16_bits(loc_row[i]))
+                             : loc_row[i];
+        const float pv = wire_bf16
+                             ? dev_usb4_bf16_to_f32(((const uint16_t *) peer_base)[tok * d_model + i])
+                             : ((const float *) peer_base)[tok * d_model + i];
+        const float bo = lv + pv;
+        const float u  = rt[i] + bo * w_inj;
+        rt[i] = u;
+        if constexpr (do_norm) s += u * u;
+    }
+    if constexpr (!do_norm) return;
+
+    __shared__ float red[16];
+    s = dev_warp_reduce_sum(s);
+    if (lane == 0) red[warp] = s;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nw) ? red[lane] : 0.0f;
+        v = dev_warp_reduce_sum(v);
+        if (lane == 0) red[0] = rsqrtf(v / (float) d_model + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+    const float * wn  = w_next_norm + c * d_model;
+    float *       dst = next_xn + row_off;
+    const int64_t blk_base = (tok * hc + c) * nblk;
+    for (int64_t b = warp; b < nblk; b += nw) {
+        const int64_t i = b * 32 + lane;
+        const float val = rt[i] * inv * wn[i];
+        dst[i] = val;
+        dev_warp_quant_f32_to_q8(val, lane, q8_qs + (blk_base + b) * 8, q8_d + (blk_base + b));
+    }
+}
+
+} // namespace
+
+void launch_usb4_post_copy(const void * src_dev, Usb4HostCtl * ctl_dev, Usb4DevState * st_dev,
+                           uint8_t * tx_dev, size_t slot_stride, size_t nbytes,
+                           uint32_t op_kind, bool f32_to_bf16, hipStream_t stream) {
+    const uint32_t nb = (src_dev == nullptr || nbytes == 0)
+                            ? 1u
+                            : (uint32_t) std::min<size_t>(64, std::max<size_t>(1, (nbytes + 4095ull) / 4096ull));
+    if (f32_to_bf16) {
+        hipLaunchKernelGGL((k_usb4_post_copy<true>), dim3(nb), dim3(256), 0, stream,
+                           src_dev, ctl_dev, st_dev, tx_dev, slot_stride, nbytes, op_kind);
+    } else {
+        hipLaunchKernelGGL((k_usb4_post_copy<false>), dim3(nb), dim3(256), 0, stream,
+                           src_dev, ctl_dev, st_dev, tx_dev, slot_stride, nbytes, op_kind);
+    }
+}
+
+void launch_usb4_wait_and_sum(void * dst_dev, const void * local_dev, Usb4HostCtl * ctl_dev,
+                              Usb4DevState * st_dev, const uint8_t * rx_dev, size_t slot_stride,
+                              size_t count, Usb4Dtype dtype, bool wire_bf16_to_f32,
+                              uint64_t timeout_ticks, hipStream_t stream) {
+    if (count == 0) return;
+    const uint32_t nb = (uint32_t) std::min<size_t>(64, std::max<size_t>(1, (count + 1023ull) / 1024ull));
+    if (dtype == Usb4Dtype::F32 && !wire_bf16_to_f32) {
+        hipLaunchKernelGGL((k_usb4_wait_and_sum<0>), dim3(nb), dim3(256), 0, stream,
+                           dst_dev, local_dev, ctl_dev, st_dev, rx_dev, slot_stride, count, timeout_ticks);
+    } else if (dtype == Usb4Dtype::F32 && wire_bf16_to_f32) {
+        hipLaunchKernelGGL((k_usb4_wait_and_sum<1>), dim3(nb), dim3(256), 0, stream,
+                           dst_dev, local_dev, ctl_dev, st_dev, rx_dev, slot_stride, count, timeout_ticks);
+    } else if (dtype == Usb4Dtype::BF16) {
+        hipLaunchKernelGGL((k_usb4_wait_and_sum<2>), dim3(nb), dim3(256), 0, stream,
+                           dst_dev, local_dev, ctl_dev, st_dev, rx_dev, slot_stride, count, timeout_ticks);
+    } else {
+        hipLaunchKernelGGL((k_usb4_wait_and_sum<3>), dim3(nb), dim3(256), 0, stream,
+                           dst_dev, local_dev, ctl_dev, st_dev, rx_dev, slot_stride, count, timeout_ticks);
+    }
+}
+
+void launch_usb4_wait_and_copy(void * dst_dev, Usb4HostCtl * ctl_dev, Usb4DevState * st_dev,
+                               const uint8_t * rx_dev, size_t slot_stride, size_t nbytes,
+                               uint64_t timeout_ticks, hipStream_t stream) {
+    const uint32_t nb = (dst_dev == nullptr || nbytes == 0)
+                            ? 1u
+                            : (uint32_t) std::min<size_t>(64, std::max<size_t>(1, (nbytes + 4095ull) / 4096ull));
+    hipLaunchKernelGGL(k_usb4_wait_and_copy, dim3(nb), dim3(256), 0, stream,
+                       dst_dev, ctl_dev, st_dev, rx_dev, slot_stride, nbytes, timeout_ticks);
+}
+
+bool launch_usb4_wait_hc_combine_norm_q8(void * kctx_ptr,
+                                         const float * local_proj,
+                                         Usb4HostCtl * ctl_dev,
+                                         Usb4DevState * st_dev,
+                                         const uint8_t * rx_dev,
+                                         size_t slot_stride,
+                                         float * res_buf,
+                                         const float * hc_inject,
+                                         const float * next_norm_w,
+                                         float * norm_out,
+                                         int n_tokens, int n_embd, int hc_count, float rms_eps,
+                                         bool wire_bf16, uint64_t timeout_ticks, hipStream_t stream) {
+    auto * kctx = (KernelContext *) kctx_ptr;
+    if (!kctx || !local_proj || !ctl_dev || !st_dev || !rx_dev || !res_buf ||
+        n_tokens < 1 || n_tokens > 16 || (n_embd % 32) != 0) {
+        return false;
+    }
+    const bool do_norm = (next_norm_w != nullptr && norm_out != nullptr);
+    dim3 grid((uint32_t) hc_count, (uint32_t) n_tokens);
+    dim3 blk(512);
+    if (do_norm && wire_bf16) {
+        hipLaunchKernelGGL((k_usb4_wait_hc_combine_norm_q8<true, true>), grid, blk, 0, stream,
+                           local_proj, ctl_dev, st_dev, rx_dev, slot_stride, res_buf, hc_inject,
+                           next_norm_w, norm_out, kctx->q8_x_qs, kctx->q8_x_d,
+                           (int64_t) n_embd, hc_count, rms_eps, timeout_ticks);
+        return true;
+    } else if (do_norm && !wire_bf16) {
+        hipLaunchKernelGGL((k_usb4_wait_hc_combine_norm_q8<true, false>), grid, blk, 0, stream,
+                           local_proj, ctl_dev, st_dev, rx_dev, slot_stride, res_buf, hc_inject,
+                           next_norm_w, norm_out, kctx->q8_x_qs, kctx->q8_x_d,
+                           (int64_t) n_embd, hc_count, rms_eps, timeout_ticks);
+        return true;
+    } else if (!do_norm && wire_bf16) {
+        hipLaunchKernelGGL((k_usb4_wait_hc_combine_norm_q8<false, true>), grid, blk, 0, stream,
+                           local_proj, ctl_dev, st_dev, rx_dev, slot_stride, res_buf, hc_inject,
+                           nullptr, nullptr, nullptr, nullptr,
+                           (int64_t) n_embd, hc_count, rms_eps, timeout_ticks);
+        return false;
+    } else {
+        hipLaunchKernelGGL((k_usb4_wait_hc_combine_norm_q8<false, false>), grid, blk, 0, stream,
+                           local_proj, ctl_dev, st_dev, rx_dev, slot_stride, res_buf, hc_inject,
+                           nullptr, nullptr, nullptr, nullptr,
+                           (int64_t) n_embd, hc_count, rms_eps, timeout_ticks);
+        return false;
     }
 }
 

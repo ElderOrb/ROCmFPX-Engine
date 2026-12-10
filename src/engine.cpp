@@ -1,5 +1,7 @@
 #include "rocmfpx/engine.hpp"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -22,6 +24,11 @@ double now_ms() {
 } // namespace
 
 InferenceEngine::~InferenceEngine() {
+    if (comm_.is_usb4_distributed() && comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
+        DistCmdHeader hdr{};
+        hdr.cmd = (uint32_t) DistCmdType::SHUTDOWN;
+        (void) comm_.ctrl().send_cmd(hdr);
+    }
     stop_rank_pool();
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
@@ -129,11 +136,49 @@ void InferenceEngine::parallel_ranks(const std::function<void(int)> & fn) {
 bool InferenceEngine::load(const EngineOptions & opts) {
     const double t0 = now_ms();
     opts_ = opts;
+    dist_has_draft_ = false;
+    dist_force_usb4_fused_ = -1;
+
+    const bool is_dist = (opts_.dist.world_size > 1);
+    if (is_dist) {
+        if (opts_.dist.world_size != 2 || (opts_.dist.rank != 0 && opts_.dist.rank != 1)) {
+            std::fprintf(stderr, "rocmfpx: distributed USB4 TP currently supports world_size=2 with rank 0 or 1\n");
+            return false;
+        }
+        opts_.mem.parallel_mode = ParallelMode::TENSOR_PARALLEL;
+        if (opts_.mem.device_ids.empty()) opts_.mem.device_ids.push_back(0);
+        if (opts_.mem.device_ids.size() > 1) opts_.mem.device_ids.resize(1);
+
+        if (!mem_.init(opts_.mem)) return false;
+        if (!comm_.init_distributed(opts_.mem.device_ids[0], opts_.dist)) return false;
+
+        if (opts_.dist.sync_model) {
+            const uint64_t have_local = (::access(opts_.model_path.c_str(), R_OK) == 0) ? 1ull : 0ull;
+            uint64_t have_peer = 0;
+            if (!comm_.ctrl().exchange_u64(have_local, have_peer)) {
+                std::fprintf(stderr, "rocmfpx: failed exchanging model presence flag with peer\n");
+                return false;
+            }
+            std::string serr;
+            if (opts_.dist.rank == 0 && have_local == 1 && have_peer == 0) {
+                if (!comm_.usb4().sync_file_send(opts_.model_path, serr)) {
+                    std::fprintf(stderr, "rocmfpx: USB4 model sync send failed: %s\n", serr.c_str());
+                    return false;
+                }
+            } else if (opts_.dist.rank == 1 && have_local == 0 && have_peer == 1) {
+                if (!comm_.usb4().sync_file_recv(opts_.model_path, serr)) {
+                    std::fprintf(stderr, "rocmfpx: USB4 model sync recv failed: %s\n", serr.c_str());
+                    return false;
+                }
+            }
+        }
+    }
+
     if (!gguf_.open(opts_.model_path, /*use_mmap=*/true)) {
         return false;
     }
 
-    if (!opts_.draft_model_path.empty()) {
+    if (!opts_.draft_model_path.empty() && (!is_dist || opts_.dist.rank == 0)) {
         has_draft_gguf_ = draft_gguf_.open(opts_.draft_model_path, /*use_mmap=*/true);
     }
 
@@ -154,8 +199,25 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         opts_.kv_type = KvCacheType::F16;
     }
 
-    if (!mem_.init(opts_.mem)) return false;
-    if (!comm_.init(opts_.mem.device_ids)) return false;
+    if (is_dist) {
+        // Verify identical model architecture and synchronize max_seq_len + kv_type from Rank 0 -> Rank 1.
+        const uint64_t fp = ((uint64_t) cfg.n_layer << 32) | (uint64_t) cfg.n_vocab;
+        uint64_t peer_fp = 0;
+        if (!comm_.ctrl().exchange_u64(fp, peer_fp) || peer_fp != fp) {
+            std::fprintf(stderr, "rocmfpx: distributed model mismatch between rank 0 and rank 1!\n");
+            return false;
+        }
+        const uint64_t cfg_pack = ((uint64_t) (uint32_t) opts_.max_seq_len << 8) | (uint64_t) (opts_.kv_type == KvCacheType::Q8_0 ? 1 : 0);
+        uint64_t peer_cfg = 0;
+        if (!comm_.ctrl().exchange_u64(cfg_pack, peer_cfg)) return false;
+        if (opts_.dist.rank == 1) {
+            opts_.max_seq_len = (int) (peer_cfg >> 8);
+            opts_.kv_type     = ((peer_cfg & 1ull) != 0) ? KvCacheType::Q8_0 : KvCacheType::F16;
+        }
+    } else {
+        if (!mem_.init(opts_.mem)) return false;
+        if (!comm_.init(opts_.mem.device_ids)) return false;
+    }
 
     const int W = comm_.world_size();
     const bool use_tp = (W > 1 && opts_.mem.parallel_mode == ParallelMode::TENSOR_PARALLEL);
@@ -212,14 +274,29 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             std::vector<double> free_b((size_t) W, 0.0);
             double min_free = 1e30, max_free = 0.0;
             bool mem_ok = true;
-            for (int r = 0; r < W; ++r) {
+            if (comm_.is_usb4_distributed()) {
                 size_t fb = 0, tb = 0;
-                if (hipSetDevice(comm_.device_id(r)) == hipSuccess && hipMemGetInfo(&fb, &tb) == hipSuccess) {
-                    free_b[(size_t) r] = (double) fb;
-                    min_free = std::min(min_free, (double) fb);
-                    max_free = std::max(max_free, (double) fb);
+                if (hipSetDevice(comm_.device_id(0)) == hipSuccess && hipMemGetInfo(&fb, &tb) == hipSuccess) {
+                    const int rg0 = comm_.global_rank(0);
+                    free_b[(size_t) rg0]     = (double) fb;
+                    free_b[(size_t) (1 - rg0)] = (double) comm_.peer_info().peer_free_vram;
+                    for (int r = 0; r < W; ++r) {
+                        min_free = std::min(min_free, free_b[(size_t) r]);
+                        max_free = std::max(max_free, free_b[(size_t) r]);
+                    }
                 } else {
                     mem_ok = false;
+                }
+            } else {
+                for (int r = 0; r < W; ++r) {
+                    size_t fb = 0, tb = 0;
+                    if (hipSetDevice(comm_.device_id(r)) == hipSuccess && hipMemGetInfo(&fb, &tb) == hipSuccess) {
+                        free_b[(size_t) r] = (double) fb;
+                        min_free = std::min(min_free, (double) fb);
+                        max_free = std::max(max_free, (double) fb);
+                    } else {
+                        mem_ok = false;
+                    }
                 }
             }
             if (mem_ok && min_free > 0.0) {
@@ -304,6 +381,16 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             }
         }
 
+        if (comm_.is_usb4_distributed() && W == 2) {
+            // Authoritatively broadcast Rank 0's MoE split ratio so both nodes build bit-identical shard tables!
+            const uint64_t r0_ppm = (uint64_t) std::llround(tp_weights[0] * 1000000.0);
+            uint64_t peer_ppm = 500000ull;
+            if (!comm_.ctrl().exchange_u64(r0_ppm, peer_ppm)) return false;
+            const uint64_t auth_ppm = (comm_.global_rank(0) == 0) ? r0_ppm : peer_ppm;
+            tp_weights[0] = (double) auth_ppm / 1000000.0;
+            tp_weights[1] = 1.0 - tp_weights[0];
+        }
+
         compute_moe_tp_splits((int) cfg.n_layer, (int64_t) cfg.n_ff_exp, moe_align_ff,
                               tp_weights, moe_tp_off, moe_tp_len);
         std::vector<int64_t> sum_len((size_t) W, 0);
@@ -359,13 +446,16 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         }
     }
 
+    const int L = comm_.local_size();
     ranks_.clear();
-    ranks_.resize(W);
+    ranks_.resize(L);
 
-    for (int r = 0; r < W; ++r) {
+    for (int r = 0; r < L; ++r) {
+        const int rg = comm_.global_rank(r);
         RankState & rs = ranks_[r];
-        rs.rank      = r;
-        rs.device_id = comm_.device_id(r);
+        rs.rank        = r;
+        rs.global_rank = rg;
+        rs.device_id   = comm_.device_id(r);
         (void) hipSetDevice(rs.device_id);
 
         rs.n_head_local         = tp_attn_ok ? (int) (cfg.n_head / W)          : (int) cfg.n_head;
@@ -375,7 +465,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         rs.ssm_k_heads_local    = tp_gdn_ok  ? (int) (cfg.ssm_group_count / W) : (int) cfg.ssm_group_count;
         rs.ssm_v_heads_local    = tp_gdn_ok  ? (int) (cfg.ssm_dt_rank / W)     : (int) cfg.ssm_dt_rank;
         rs.lm_head_vocab_local  = tp_lm_ok   ? (int64_t) (cfg.n_vocab / W)     : (int64_t) cfg.n_vocab;
-        rs.lm_head_vocab_offset = tp_lm_ok   ? (int64_t) r * rs.lm_head_vocab_local : 0;
+        rs.lm_head_vocab_offset = tp_lm_ok   ? (int64_t) rg * rs.lm_head_vocab_local : 0;
         rs.tp_gdn_sharded       = tp_gdn_ok;
         rs.tp_shexp_sharded     = tp_shexp_ok;
         rs.tp_lm_sharded        = tp_lm_ok;
@@ -393,7 +483,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 if (rs.hadamard_signs_dev.find(sw) == rs.hadamard_signs_dev.end()) {
                     int8_t * d_sub = (int8_t *) mem_.alloc_vram(rs.device_id, sw);
                     if (!d_sub) return false;
-                    (void) hipMemcpy(d_sub, kv.second.data() + (size_t) r * sw, sw, hipMemcpyHostToDevice);
+                    (void) hipMemcpy(d_sub, kv.second.data() + (size_t) rg * sw, sw, hipMemcpyHostToDevice);
                     rs.hadamard_signs_dev[sw] = d_sub;
                 }
             }
@@ -403,12 +493,12 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                             int64_t custom_off = -1, int64_t custom_len = -1) -> bool {
             const auto * ti = gguf_.find_tensor(name);
             if (!ti) return false;
-            return mem_.load_tensor(gguf_, *ti, shard_dim, r, use_tp ? W : 1, swiz, force_ram, dst, custom_off, custom_len);
+            return mem_.load_tensor(gguf_, *ti, shard_dim, rg, use_tp ? W : 1, swiz, force_ram, dst, custom_off, custom_len);
         };
         auto load_opt = [&](const std::string & name, DeviceTensor & dst, int shard_dim, bool swiz, bool force_ram = false) -> bool {
             const auto * ti = gguf_.find_tensor(name);
             if (!ti) return true;
-            return mem_.load_tensor(gguf_, *ti, shard_dim, r, use_tp ? W : 1, swiz, force_ram, dst);
+            return mem_.load_tensor(gguf_, *ti, shard_dim, rg, use_tp ? W : 1, swiz, force_ram, dst);
         };
 
         // Load embeddings, output_norm (or output_hc_* for Hyper-Connection models), lm_head.
@@ -450,7 +540,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             lw.is_moe       = (gguf_.find_tensor(p + "ffn_gate_exps.weight") != nullptr);
             lw.owner_rank   = (opts_.mem.parallel_mode == ParallelMode::LAYER_PARALLEL && W > 1)
                               ? (int) (il * W / cfg.n_layer)
-                              : r;
+                              : rg;
 
             // Optional Hybrid RAM offloading of deep layers if user requested ram_offload_mb > 0 and single GPU overflows.
             const bool offload_layer = false;
@@ -524,7 +614,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                     const int64_t n_v    = (int64_t) cfg.ssm_dt_rank;
                     const int64_t rep    = n_v / n_k;
                     const int64_t hd     = (int64_t) cfg.ssm_state_size;
-                    const int64_t k_off  = (int64_t) r * nk_loc;
+                    const int64_t k_off  = (int64_t) rg * nk_loc;
 
                     std::vector<std::pair<int64_t, int64_t>> v_1d, ba_r, v_cols, conv_r, qkvg_r;
                     for (int64_t g = 0; g < rep; ++g) {
@@ -600,8 +690,8 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 const int sd_row    = tp_ffn_ok ? 0 : -1;
                 const int sd_sh_col = tp_shexp_ok ? 1 : -1;
                 const int sd_sh_row = tp_shexp_ok ? 0 : -1;
-                const int64_t m_off = (tp_ffn_ok && il < moe_tp_off.size()) ? moe_tp_off[(size_t) il][(size_t) r] : -1;
-                const int64_t m_len = (tp_ffn_ok && il < moe_tp_len.size()) ? moe_tp_len[(size_t) il][(size_t) r] : -1;
+                const int64_t m_off = (tp_ffn_ok && il < moe_tp_off.size()) ? moe_tp_off[(size_t) il][(size_t) rg] : -1;
+                const int64_t m_len = (tp_ffn_ok && il < moe_tp_len.size()) ? moe_tp_len[(size_t) il][(size_t) rg] : -1;
                 if (!load_req(p + "ffn_gate_inp.weight", lw.w_router, -1, false)) return false;
                 if (!load_req(p + "ffn_gate_exps.weight", lw.w_gate_exps, sd_col, true, false, m_off, m_len)) return false;
                 if (!load_req(p + "ffn_up_exps.weight",   lw.w_up_exps,   sd_col, true, false, m_off, m_len)) return false;
@@ -645,13 +735,13 @@ bool InferenceEngine::load(const EngineOptions & opts) {
 
         // Allocate kernel workspaces + activation buffers for max_batch_tokens.
         const size_t Tmax = (size_t) opts_.max_batch_tokens;
-        const size_t alloc_ssm_inner  = (r == 0 || !rs.tp_gdn_sharded) ? (size_t) cfg.ssm_inner_size  : (size_t) rs.ssm_v_heads_local * cfg.ssm_state_size;
-        const size_t alloc_ssm_groups = (r == 0 || !rs.tp_gdn_sharded) ? (size_t) cfg.ssm_group_count : (size_t) rs.ssm_k_heads_local;
-        const size_t alloc_ssm_dt     = (r == 0 || !rs.tp_gdn_sharded) ? (size_t) cfg.ssm_dt_rank     : (size_t) rs.ssm_v_heads_local;
+        const size_t alloc_ssm_inner  = (rg == 0 || !rs.tp_gdn_sharded) ? (size_t) cfg.ssm_inner_size  : (size_t) rs.ssm_v_heads_local * cfg.ssm_state_size;
+        const size_t alloc_ssm_groups = (rg == 0 || !rs.tp_gdn_sharded) ? (size_t) cfg.ssm_group_count : (size_t) rs.ssm_k_heads_local;
+        const size_t alloc_ssm_dt     = (rg == 0 || !rs.tp_gdn_sharded) ? (size_t) cfg.ssm_dt_rank     : (size_t) rs.ssm_v_heads_local;
         const size_t max_act_dim = std::max<size_t>({
             (size_t) cfg.n_embd * cfg.hc_count,
             (size_t) rs.n_ff_local,
-            (size_t) cfg.n_expert_used * (size_t) (tp_ffn_ok ? max_ff_exp_rank[(size_t) r] : (int64_t) cfg.n_ff_exp),
+            (size_t) cfg.n_expert_used * (size_t) (tp_ffn_ok ? max_ff_exp_rank[(size_t) rg] : (int64_t) cfg.n_ff_exp),
             (size_t) rs.n_head_local * cfg.head_dim_k * 2,
             alloc_ssm_inner * 2 + 2 * alloc_ssm_groups * cfg.ssm_state_size
         });
@@ -660,9 +750,9 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             return false;
         }
         if (cfg.n_expert > 0) {
-            const bool r0_unsharded_mtp = (r == 0 && (cfg.n_layer_nextn > 0 ||
+            const bool r0_unsharded_mtp = (rg == 0 && (cfg.n_layer_nextn > 0 ||
                                            (has_draft_gguf_ && !draft_gguf_.config().dflash2.enabled)));
-            const int d_ff_e = (tp_ffn_ok && !r0_unsharded_mtp) ? (int) max_ff_exp_rank[(size_t) r] : (int) cfg.n_ff_exp;
+            const int d_ff_e = (tp_ffn_ok && !r0_unsharded_mtp) ? (int) max_ff_exp_rank[(size_t) rg] : (int) cfg.n_ff_exp;
             if (!rs.kctx.init_moe(opts_.max_batch_tokens, (int) cfg.n_expert, (int) cfg.n_expert_used,
                                   (int) cfg.n_embd, d_ff_e)) {
                 return false;
@@ -671,8 +761,8 @@ bool InferenceEngine::load(const EngineOptions & opts) {
 
         // Allocate activation buffers large enough for unsharded MTP on Rank 0 when TP is active.
         const int max_verify_T = 32;
-        const int alloc_n_head    = (r == 0) ? (int) cfg.n_head    : rs.n_head_local;
-        const int alloc_n_head_kv = (r == 0) ? (int) cfg.n_head_kv : rs.n_head_kv_local;
+        const int alloc_n_head    = (rg == 0) ? (int) cfg.n_head    : rs.n_head_local;
+        const int alloc_n_head_kv = (rg == 0) ? (int) cfg.n_head_kv : rs.n_head_kv_local;
         const size_t qkv_max = std::max<size_t>(
             (size_t) alloc_n_head * cfg.head_dim_k * 2,
             alloc_ssm_inner + 2 * alloc_ssm_groups * cfg.ssm_state_size);
@@ -741,7 +831,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             rs.ple_conv_state = (float *) mem_.alloc_vram(rs.device_id, rs.ple_conv_bytes);
             (void) hipMemset(rs.ple_conv_state, 0, rs.ple_conv_bytes);
         }
-        const size_t logits_vocab = (r == 0 || !rs.tp_lm_sharded) ? (size_t) cfg.n_vocab : (size_t) rs.lm_head_vocab_local;
+        const size_t logits_vocab = (rg == 0 || !rs.tp_lm_sharded) ? (size_t) cfg.n_vocab : (size_t) rs.lm_head_vocab_local;
         rs.d_logits     = (float *)   mem_.alloc_vram(rs.device_id, (size_t) max_verify_T * logits_vocab * sizeof(float));
         rs.d_tok_ids    = (int32_t *) mem_.alloc_vram(rs.device_id, Tmax * sizeof(int32_t));
         rs.d_pos        = (int32_t *) mem_.alloc_vram(rs.device_id, sizeof(int32_t));
@@ -750,7 +840,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         (void) hipEventCreateWithFlags(&rs.ple_ev, hipEventDisableTiming);
 
         // Direct PCIe-P2P 2-GPU ping-pong buffers + uncached SCOPE_SYS signal flags (100% HIP-Graph capturable!).
-        if (W == 2 && comm_.p2p_enabled()) {
+        if (L == 2 && W == 2 && comm_.p2p_enabled()) {
             const size_t n_sig_slots = std::max<size_t>(512, (size_t) cfg.n_layer * 4 + 32);
             const size_t sp_max_elems = ((size_t) opts_.max_batch_tokens / 2) * cfg.n_embd;
             const size_t sp_max_q8    = sp_max_elems + (sp_max_elems / 32) * sizeof(float) + 256;
@@ -836,7 +926,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                                        opts_.spec.mode == SpecMode::DFLASH || opts_.spec.mode == SpecMode::DFLASH2 ||
                                        opts_.spec.mode == SpecMode::DSPARK || opts_.spec.mode == SpecMode::HYBRID ||
                                        has_draft_gguf_);
-        if (r == 0 && want_neural_spec && cfg.hc_count > 1) {
+        if (rg == 0 && want_neural_spec && cfg.hc_count > 1) {
             GgufFile & msrc = has_draft_gguf_ ? draft_gguf_ : gguf_;
             const std::string mp = "blk." + std::to_string(cfg.n_layer) + ".";
             if (msrc.find_tensor(mp + "nextn.eh_proj.weight") != nullptr) {
@@ -940,7 +1030,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         }
 
         // Load real external DFlash2 Block-Diffusion Drafter + Low-Rank Candidate Selector on Rank 0!
-        if (r == 0 && has_draft_gguf_ && !rs.has_mtp &&
+        if (rg == 0 && has_draft_gguf_ && !rs.has_mtp &&
             (draft_gguf_.config().dflash2.enabled || draft_gguf_.find_tensor("fc.weight") != nullptr)) {
             const ModelConfig & dcfg = draft_gguf_.config();
             auto & df = rs.dflash2;
@@ -1144,11 +1234,21 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         }
     }
 
-    if (W > 1) {
+    if (comm_.is_usb4_distributed()) {
+        uint64_t local_sn = (uint64_t) std::max(0, ranks_[0].spec_snap_slots);
+        uint64_t peer_sn  = local_sn;
+        if (!comm_.ctrl().exchange_u64(local_sn, peer_sn)) return false;
+        ranks_[0].spec_snap_slots = (int) std::min(local_sn, peer_sn);
+
+        uint64_t local_draft = (ranks_[0].has_mtp || ranks_[0].has_dflash2) ? 1ull : 0ull;
+        uint64_t peer_draft  = 0ull;
+        if (!comm_.ctrl().exchange_u64(local_draft, peer_draft)) return false;
+        dist_has_draft_ = (local_draft != 0ull || peer_draft != 0ull);
+    } else if (L > 1) {
         int min_sn = ranks_[0].spec_snap_slots;
-        for (int r = 1; r < W; ++r) min_sn = std::min(min_sn, ranks_[r].spec_snap_slots);
-        for (int r = 0; r < W; ++r) ranks_[r].spec_snap_slots = min_sn;
-        start_rank_pool(W);
+        for (int r = 1; r < L; ++r) min_sn = std::min(min_sn, ranks_[r].spec_snap_slots);
+        for (int r = 0; r < L; ++r) ranks_[r].spec_snap_slots = min_sn;
+        start_rank_pool(L);
     }
 
     cur_pos_ = 0;
@@ -1157,6 +1257,11 @@ bool InferenceEngine::load(const EngineOptions & opts) {
 }
 
 void InferenceEngine::reset_kv_cache() {
+    if (comm_.is_usb4_distributed() && comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
+        DistCmdHeader hdr{};
+        hdr.cmd = (uint32_t) DistCmdType::RESET_KV;
+        (void) comm_.ctrl().send_cmd(hdr);
+    }
     const ModelConfig & cfg = gguf_.config();
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
@@ -1194,6 +1299,11 @@ void InferenceEngine::reset_kv_cache() {
 }
 
 void InferenceEngine::snapshot_recurrent_state() {
+    if (comm_.is_usb4_distributed() && comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
+        DistCmdHeader hdr{};
+        hdr.cmd = (uint32_t) DistCmdType::SNAPSHOT_RECR;
+        (void) comm_.ctrl().send_cmd(hdr);
+    }
     const ModelConfig & cfg = gguf_.config();
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
@@ -1213,6 +1323,12 @@ void InferenceEngine::snapshot_recurrent_state() {
 }
 
 void InferenceEngine::restore_recurrent_state(int step_idx) {
+    if (comm_.is_usb4_distributed() && comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
+        DistCmdHeader hdr{};
+        hdr.cmd  = (uint32_t) DistCmdType::RESTORE_RECR;
+        hdr.arg0 = (int32_t) step_idx;
+        (void) comm_.ctrl().send_cmd(hdr);
+    }
     const ModelConfig & cfg = gguf_.config();
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
@@ -1240,11 +1356,66 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                     std::vector<int32_t> & out_argmax, bool compute_all_logits) {
     const ModelConfig & cfg = gguf_.config();
     const int W = comm_.world_size();
-    const bool use_tp = (W > 1 && opts_.mem.parallel_mode == ParallelMode::TENSOR_PARALLEL);
+    const int L = (int) ranks_.size();
+    const bool use_tp      = (W > 1 && opts_.mem.parallel_mode == ParallelMode::TENSOR_PARALLEL);
+    const bool use_usb4_ar = (comm_.is_usb4_distributed() && use_tp);
 
-    std::vector<hipStream_t> streams(W);
-    std::vector<void *>      proj_bufs(W);
-    for (int r = 0; r < W; ++r) {
+    const bool do_prof = (std::getenv("ROCMFPX_PROFILE") != nullptr);
+
+    // Check whether all MoE layers on local ranks qualify for zero-host-sync GPU dispatch.
+    bool moe_zero_sync_ok = true;
+    for (int r = 0; r < L && moe_zero_sync_ok; ++r) {
+        const RankState & rs = ranks_[r];
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            const LayerWeights & lw = rs.layers[il];
+            if (!lw.is_moe) continue;
+            if (lw.w_gate_exps.tier != MemoryTier::VRAM || lw.w_up_exps.tier != MemoryTier::VRAM ||
+                lw.w_down_exps.tier != MemoryTier::VRAM ||
+                lw.w_gate_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
+                lw.w_up_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
+                lw.w_down_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
+                lw.w_gate_exps.type != lw.w_up_exps.type ||
+                (lw.w_gate_exps.type != TensorType::Q2_T_ROCMFPX &&
+                 lw.w_gate_exps.type != TensorType::Q3_T_ROCMFPX &&
+                 lw.w_gate_exps.type != TensorType::Q4_T_ROCMFPX &&
+                 lw.w_gate_exps.type != TensorType::Q4_0_ROCMI4 &&
+                 lw.w_gate_exps.type != TensorType::Q2_0_ROCME8 &&
+                 lw.w_gate_exps.type != TensorType::Q2_0_ROCMFPX) ||
+                (lw.w_down_exps.type != TensorType::Q2_T_ROCMFPX &&
+                 lw.w_down_exps.type != TensorType::Q3_T_ROCMFPX &&
+                 lw.w_down_exps.type != TensorType::Q4_T_ROCMFPX &&
+                 lw.w_down_exps.type != TensorType::Q4_0_ROCMI4 &&
+                 lw.w_down_exps.type != TensorType::Q2_0_ROCME8 &&
+                 lw.w_down_exps.type != TensorType::Q2_0_ROCMFPX)) {
+                moe_zero_sync_ok = false;
+                break;
+            }
+        }
+    }
+
+    const bool no_usb4_fused_env = (std::getenv("ROCMFPX_NO_USB4_FUSED") != nullptr);
+    bool use_usb4_fused =
+        (use_usb4_ar && !no_usb4_fused_env && !do_prof && !opts_.verbose &&
+         n_tokens >= 1 && n_tokens <= 16 && !cfg.rms_weight_plus1 && (cfg.n_embd % 32 == 0) &&
+         moe_zero_sync_ok);
+    if (dist_force_usb4_fused_ >= 0) {
+        use_usb4_fused = use_usb4_ar && (dist_force_usb4_fused_ != 0);
+    }
+    if (use_usb4_ar && comm_.global_rank(0) == 0) {
+        DistCmdHeader hdr{};
+        hdr.cmd   = (uint32_t) DistCmdType::FORWARD;
+        hdr.arg0  = (int32_t) pos;
+        hdr.arg1  = (int32_t) n_tokens;
+        hdr.flags = (compute_all_logits ? 1u : 0u) | (use_usb4_fused ? 2u : 0u);
+        if (!comm_.ctrl().send_cmd(hdr, token_ids, (size_t) n_tokens * sizeof(int32_t))) {
+            std::fprintf(stderr, "rocmfpx: failed dispatching FORWARD RPC to USB4 worker\n");
+            return false;
+        }
+    }
+
+    std::vector<hipStream_t> streams(L);
+    std::vector<void *>      proj_bufs(L);
+    for (int r = 0; r < L; ++r) {
         streams[r]   = mem_.compute_stream(r);
         proj_bufs[r] = ranks_[r].d_proj_out;
     }
@@ -1263,7 +1434,6 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                      h.size() > 2 ? h[2] : 0.f, h.size() > 3 ? h[3] : 0.f);
     };
 
-    const bool do_prof = (std::getenv("ROCMFPX_PROFILE") != nullptr);
     double p_ple_io = 0, p_ple = 0, p_hc = 0, p_gdn_p = 0, p_gdn_s = 0, p_att_p = 0, p_att_fa = 0, p_moe = 0, p_sh = 0, p_ar = 0, p_head = 0;
     auto ptick = [&](double & acc, double & t_mark) {
         if (!do_prof) return;
@@ -1276,7 +1446,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
 
     // 1. Upload token IDs & device pos scalar (+ PLE from Tier-2 NVMe SSD LRU cache) BEFORE graph capture/replay!
     const int32_t pos_i32 = (int32_t) pos;
-    for (int r = 0; r < W; ++r) {
+    for (int r = 0; r < L; ++r) {
         RankState & rs = ranks_[r];
         (void) hipSetDevice(rs.device_id);
         (void) hipMemcpyAsync(rs.d_tok_ids, token_ids, (size_t) n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, streams[r]);
@@ -1406,7 +1576,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             prepare_ple_host();
             mem_.stats_mut().ssd_cache_hits   = ple_ssd_cache_.hits();
             mem_.stats_mut().ssd_cache_misses = ple_ssd_cache_.misses();
-            for (int r = 0; r < W; ++r) {
+            for (int r = 0; r < L; ++r) {
                 (void) hipSetDevice(ranks_[r].device_id);
                 (void) hipMemcpyAsync(ranks_[r].d_ple_emb, ple_host_pinned_,
                                       (size_t) n_tokens * (size_t) ple_dim_all * sizeof(float),
@@ -1420,40 +1590,9 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         t_mark = t1;
     }
 
-    // Check whether all MoE layers on all ranks qualify for zero-host-sync GPU dispatch.
-    bool moe_zero_sync_ok = true;
-    for (int r = 0; r < W && moe_zero_sync_ok; ++r) {
-        const RankState & rs = ranks_[r];
-        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
-            const LayerWeights & lw = rs.layers[il];
-            if (!lw.is_moe) continue;
-            if (lw.w_gate_exps.tier != MemoryTier::VRAM || lw.w_up_exps.tier != MemoryTier::VRAM ||
-                lw.w_down_exps.tier != MemoryTier::VRAM ||
-                lw.w_gate_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
-                lw.w_up_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
-                lw.w_down_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
-                lw.w_gate_exps.type != lw.w_up_exps.type ||
-                (lw.w_gate_exps.type != TensorType::Q2_T_ROCMFPX &&
-                 lw.w_gate_exps.type != TensorType::Q3_T_ROCMFPX &&
-                 lw.w_gate_exps.type != TensorType::Q4_T_ROCMFPX &&
-                 lw.w_gate_exps.type != TensorType::Q4_0_ROCMI4 &&
-                 lw.w_gate_exps.type != TensorType::Q2_0_ROCME8 &&
-                 lw.w_gate_exps.type != TensorType::Q2_0_ROCMFPX) ||
-                (lw.w_down_exps.type != TensorType::Q2_T_ROCMFPX &&
-                 lw.w_down_exps.type != TensorType::Q3_T_ROCMFPX &&
-                 lw.w_down_exps.type != TensorType::Q4_T_ROCMFPX &&
-                 lw.w_down_exps.type != TensorType::Q4_0_ROCMI4 &&
-                 lw.w_down_exps.type != TensorType::Q2_0_ROCME8 &&
-                 lw.w_down_exps.type != TensorType::Q2_0_ROCMFPX)) {
-                moe_zero_sync_ok = false;
-                break;
-            }
-        }
-    }
-
     const bool no_p2p_ar_env = (std::getenv("ROCMFPX_NO_P2P_AR") != nullptr);
     const bool use_p2p_ar =
-        (!no_p2p_ar_env && !do_prof && !opts_.verbose && W == 2 && use_tp && comm_.p2p_enabled() &&
+        (!no_p2p_ar_env && !do_prof && !opts_.verbose && L == 2 && W == 2 && use_tp && comm_.p2p_enabled() &&
          n_tokens >= 1 && n_tokens <= 16 && !cfg.rms_weight_plus1 && (cfg.n_embd % 32 == 0) &&
          moe_zero_sync_ok && ranks_[0].d_p2p_sig && ranks_[1].d_p2p_sig &&
          ranks_[0].d_p2p_buf[0] && ranks_[1].d_p2p_buf[0] &&
@@ -1462,49 +1601,61 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
 
     if (use_p2p_ar) {
         ++p2p_epoch_;
-        for (int r = 0; r < W; ++r) {
+        for (int r = 0; r < L; ++r) {
             (void) hipSetDevice(ranks_[r].device_id);
             (void) hipMemcpyAsync(ranks_[r].d_p2p_epoch, &p2p_epoch_, sizeof(uint32_t), hipMemcpyHostToDevice, streams[r]);
         }
     }
 
-    // FAST PATH: Replay Full-Model Captured HIP Graph (1-GPU OR 2-GPU Direct P2P!) for T=1 Decode & T=1..16 Verify!
-    const bool no_graphs_env = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
-    auto can_graph = [&]() -> bool {
-        if (do_prof || no_graphs_env || !opts_.use_hip_graphs || opts_.verbose || !moe_zero_sync_ok) return false;
-        if (W != 1 && !use_p2p_ar) return false;
-        if (compute_all_logits) {
-            if (n_tokens < 1 || n_tokens > 16) return false;
-        } else {
-            if (n_tokens != 1 || ranks_[0].has_mtp || ranks_[0].has_dflash2) return false;
-        }
-        return true;
-    };
-
-    const bool use_graph = can_graph();
-    std::vector<hipGraphExec_t *> graph_slots((size_t) W, nullptr);
-    std::vector<bool *>           tried_slots((size_t) W, nullptr);
-    bool all_graphs_ready = use_graph;
-    if (use_graph) {
-        for (int r = 0; r < W; ++r) {
-            graph_slots[r] = compute_all_logits ? &ranks_[r].graph_exec_verify[n_tokens] : &ranks_[r].graph_exec_t1;
-            tried_slots[r] = compute_all_logits ? &ranks_[r].graph_verify_tried[n_tokens] : &ranks_[r].graph_t1_tried;
-            if (!(*graph_slots[r])) all_graphs_ready = false;
-        }
-    }
-    if (all_graphs_ready) {
-        const int n_out = compute_all_logits ? n_tokens : 1;
-        const int lm_ranks = ranks_[0].tp_lm_sharded ? W : 1;
-        for (int r = 0; r < W; ++r) {
-            (void) hipSetDevice(ranks_[r].device_id);
-            (void) hipGraphLaunch(*graph_slots[r], streams[r]);
-        }
+    // Unified argmax gather for 1-GPU, local 2-GPU TP, and Dual-USB4 Distributed TP!
+    auto gather_argmax = [&](int n_out) -> bool {
         out_argmax.resize((size_t) n_out);
+        if (comm_.is_usb4_distributed()) {
+            RankState & rs0 = ranks_[0];
+            (void) hipSetDevice(rs0.device_id);
+            if (!rs0.tp_lm_sharded) {
+                if (rs0.global_rank == 0) {
+                    (void) hipMemcpyAsync(out_argmax.data(), rs0.d_argmax_id, (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[0]);
+                }
+                (void) hipStreamSynchronize(streams[0]);
+            } else {
+                std::vector<int32_t> h_id((size_t) n_out, 0);
+                std::vector<float>   h_val((size_t) n_out, -1e30f);
+                (void) hipMemcpyAsync(h_id.data(),  rs0.d_argmax_id,  (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[0]);
+                (void) hipMemcpyAsync(h_val.data(), rs0.d_argmax_val, (size_t) n_out * sizeof(float),   hipMemcpyDeviceToHost, streams[0]);
+                (void) hipStreamSynchronize(streams[0]);
+                if (rs0.global_rank == 0) {
+                    std::vector<int32_t> p_id((size_t) n_out, 0);
+                    std::vector<float>   p_val((size_t) n_out, -1e30f);
+                    if (!comm_.ctrl().recv_exact(p_id.data(),  (size_t) n_out * sizeof(int32_t)) ||
+                        !comm_.ctrl().recv_exact(p_val.data(), (size_t) n_out * sizeof(float))) {
+                        std::fprintf(stderr, "rocmfpx: failed receiving sharded argmax from USB4 worker\n");
+                        return false;
+                    }
+                    const int32_t peer_off = (int32_t) rs0.lm_head_vocab_local;
+                    for (int t = 0; t < n_out; ++t) {
+                        out_argmax[t] = (p_val[t] > h_val[t]) ? (p_id[t] + peer_off) : h_id[t];
+                    }
+                } else {
+                    if (!comm_.ctrl().send_exact(h_id.data(),  (size_t) n_out * sizeof(int32_t)) ||
+                        !comm_.ctrl().send_exact(h_val.data(), (size_t) n_out * sizeof(float))) {
+                        std::fprintf(stderr, "rocmfpx: failed sending sharded argmax to USB4 coordinator\n");
+                        return false;
+                    }
+                }
+            }
+            if (!comm_.usb4().is_healthy()) {
+                std::fprintf(stderr, "rocmfpx: USB4 channel error: %s\n", comm_.usb4().last_error().c_str());
+                return false;
+            }
+            return true;
+        }
+        const int lm_ranks = ranks_[0].tp_lm_sharded ? L : 1;
         if (lm_ranks == 1) {
             (void) hipSetDevice(ranks_[0].device_id);
             (void) hipMemcpyAsync(out_argmax.data(), ranks_[0].d_argmax_id, (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[0]);
             (void) hipStreamSynchronize(streams[0]);
-            for (int r = 1; r < W; ++r) {
+            for (int r = 1; r < L; ++r) {
                 (void) hipSetDevice(ranks_[r].device_id);
                 (void) hipStreamSynchronize(streams[r]);
             }
@@ -1516,7 +1667,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 (void) hipMemcpyAsync(h_ids[r].data(),  ranks_[r].d_argmax_id,  (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[r]);
                 (void) hipMemcpyAsync(h_vals[r].data(), ranks_[r].d_argmax_val, (size_t) n_out * sizeof(float),   hipMemcpyDeviceToHost, streams[r]);
             }
-            for (int r = 0; r < W; ++r) {
+            for (int r = 0; r < L; ++r) {
                 (void) hipSetDevice(ranks_[r].device_id);
                 (void) hipStreamSynchronize(streams[r]);
             }
@@ -1533,6 +1684,39 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             }
         }
         return true;
+    };
+
+    // FAST PATH: Replay Full-Model Captured HIP Graph (1-GPU, 2-GPU Direct P2P, OR 2-Node Dual-USB4!) for T=1 Decode & T=1..16 Verify!
+    const bool no_graphs_env = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+    auto can_graph = [&]() -> bool {
+        if (do_prof || no_graphs_env || !opts_.use_hip_graphs || opts_.verbose || !moe_zero_sync_ok) return false;
+        if (W != 1 && !use_p2p_ar && !use_usb4_ar) return false;
+        if (compute_all_logits) {
+            if (n_tokens < 1 || n_tokens > 16) return false;
+        } else {
+            if (n_tokens != 1 || ranks_[0].has_mtp || ranks_[0].has_dflash2 || dist_has_draft_) return false;
+        }
+        return true;
+    };
+
+    const bool use_graph = can_graph();
+    std::vector<hipGraphExec_t *> graph_slots((size_t) L, nullptr);
+    std::vector<bool *>           tried_slots((size_t) L, nullptr);
+    bool all_graphs_ready = use_graph;
+    if (use_graph) {
+        for (int r = 0; r < L; ++r) {
+            graph_slots[r] = compute_all_logits ? &ranks_[r].graph_exec_verify[n_tokens] : &ranks_[r].graph_exec_t1;
+            tried_slots[r] = compute_all_logits ? &ranks_[r].graph_verify_tried[n_tokens] : &ranks_[r].graph_t1_tried;
+            if (!(*graph_slots[r])) all_graphs_ready = false;
+        }
+    }
+    if (all_graphs_ready) {
+        const int n_out = compute_all_logits ? n_tokens : 1;
+        for (int r = 0; r < L; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            (void) hipGraphLaunch(*graph_slots[r], streams[r]);
+        }
+        return gather_argmax(n_out);
     }
 
     bool capturing_graph = false;
@@ -1541,7 +1725,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         if (ready_to_capture) {
             // Avoid spilling a shared GPU into slow GTT system RAM by verifying >= 512 MiB free VRAM before graph capture.
             bool vram_ok_for_graph = true;
-            for (int r = 0; r < W; ++r) {
+            for (int r = 0; r < L; ++r) {
                 size_t free_b = 0, tot_b = 0;
                 (void) hipSetDevice(ranks_[r].device_id);
                 if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess && free_b < 512ull * 1024 * 1024) {
@@ -1549,16 +1733,16 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     break;
                 }
             }
-            for (int r = 0; r < W; ++r) *tried_slots[r] = true;
+            for (int r = 0; r < L; ++r) *tried_slots[r] = true;
             if (vram_ok_for_graph) {
-                for (int r = 0; r < W; ++r) {
+                for (int r = 0; r < L; ++r) {
                     (void) hipSetDevice(ranks_[r].device_id);
                     (void) hipStreamSynchronize(streams[r]);
                 }
-                const hipStreamCaptureMode cap_mode = (W > 1) ? hipStreamCaptureModeRelaxed : hipStreamCaptureModeThreadLocal;
+                const hipStreamCaptureMode cap_mode = (L > 1) ? hipStreamCaptureModeRelaxed : hipStreamCaptureModeThreadLocal;
                 bool begin_ok = true;
                 int begun = 0;
-                for (int r = 0; r < W; ++r) {
+                for (int r = 0; r < L; ++r) {
                     (void) hipSetDevice(ranks_[r].device_id);
                     if (hipStreamBeginCapture(streams[r], cap_mode) == hipSuccess) {
                         ++begun;
@@ -1582,14 +1766,14 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     }
 
     auto run_ranks = [&](auto && fn) {
-        if (W > 1 && !capturing_graph && !use_p2p_ar) {
+        if (L > 1 && !capturing_graph && !use_p2p_ar) {
             parallel_ranks(fn);
         } else {
-            for (int r = 0; r < W; ++r) fn(r);
+            for (int r = 0; r < L; ++r) fn(r);
         }
     };
 
-    for (int r = 0; r < W; ++r) {
+    for (int r = 0; r < L; ++r) {
         RankState & rs = ranks_[r];
         (void) hipSetDevice(rs.device_id);
         launch_embed_lookup(rs.tok_embd, rs.d_tok_ids, rs.d_x, n_tokens, streams[r]);
@@ -1651,28 +1835,29 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         if (!a_sh || !f_sh) all_post_ple_sharded = false;
     }
     const bool use_sp_hc =
-        (!no_sp_hc_env && !opts_.verbose && !ranks_[0].has_dflash2 && all_post_ple_sharded && !compute_all_logits &&
+        (!no_sp_hc_env && !opts_.verbose && !comm_.is_usb4_distributed() && L == 2 && !ranks_[0].has_dflash2 &&
+         all_post_ple_sharded && !compute_all_logits &&
          n_tokens >= 64 && (n_tokens % 2 == 0) && cfg.hc_count > 1 &&
          (size_t) n_tokens * cfg.n_embd * 2 <= ranks_[0].kctx.bf16_act_elems);
     const int    sp_t_half  = use_sp_hc ? (n_tokens / 2) : n_tokens;
     const size_t full_elems = (size_t) n_tokens * cfg.n_embd;
     const size_t sp_elems   = (size_t) sp_t_half * cfg.n_embd;
     const size_t hc_dim_all = (size_t) cfg.hc_count * cfg.n_embd;
-    std::vector<void *>       bf16_full_bufs((size_t) W, nullptr);
-    std::vector<const void *> bf16_full_cbufs((size_t) W, nullptr);
-    std::vector<void *>       bf16_half_bufs((size_t) W, nullptr);
-    std::vector<const void *> bf16_half_cbufs((size_t) W, nullptr);
-    for (int r = 0; r < W; ++r) {
+    std::vector<void *>       bf16_full_bufs((size_t) L, nullptr);
+    std::vector<const void *> bf16_full_cbufs((size_t) L, nullptr);
+    std::vector<void *>       bf16_half_bufs((size_t) L, nullptr);
+    std::vector<const void *> bf16_half_cbufs((size_t) L, nullptr);
+    for (int r = 0; r < L; ++r) {
         bf16_full_bufs[r]  = ranks_[r].kctx.bf16_act_buf;
         bf16_full_cbufs[r] = ranks_[r].kctx.bf16_act_buf;
         bf16_half_bufs[r]  = ranks_[r].kctx.bf16_act_buf + full_elems;
         bf16_half_cbufs[r] = ranks_[r].kctx.bf16_act_buf + full_elems;
     }
-    const bool use_bf16_prefill_ar = (W > 1 && use_tp && !use_p2p_ar && n_tokens >= 32 && cfg.hc_count > 1 &&
+    const bool use_bf16_prefill_ar = (W > 1 && use_tp && !use_p2p_ar && !use_usb4_ar && n_tokens >= 32 && cfg.hc_count > 1 &&
                                       full_elems <= ranks_[0].kctx.bf16_act_elems);
     const size_t sp_q8_bytes  = sp_elems + (sp_elems / 32) * sizeof(float);
     const bool use_q8_p2p_bar =
-        (use_sp_hc && W == 2 && comm_.p2p_enabled() && (sp_elems % 32 == 0) &&
+        (use_sp_hc && L == 2 && W == 2 && comm_.p2p_enabled() && (sp_elems % 32 == 0) &&
          ranks_[0].d_p2p_sig && ranks_[1].d_p2p_sig && ranks_[0].d_p2p_epoch && ranks_[1].d_p2p_epoch &&
          ranks_[0].d_p2p_sp_ag && ranks_[1].d_p2p_sp_ag && ranks_[0].d_p2p_sp_rs && ranks_[1].d_p2p_sp_rs);
     if (use_q8_p2p_bar && !use_p2p_ar) {
@@ -1728,8 +1913,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     };
 
     const float attn_scale = 1.0f / std::sqrt((float) cfg.head_dim_k);
-    std::vector<uint8_t> next_hc_norm_ready((size_t) W, 0);
-    std::vector<uint8_t> next_hc_bf16_ready((size_t) W, 0);
+    std::vector<uint8_t> next_hc_norm_ready((size_t) L, 0);
+    std::vector<uint8_t> next_hc_bf16_ready((size_t) L, 0);
 
     // 2. Execute transformer layers.
     for (uint32_t il = 0; il < cfg.n_layer; ++il) {
@@ -1744,7 +1929,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 mem_.stats_mut().ssd_cache_hits   = ple_ssd_cache_.hits();
                 mem_.stats_mut().ssd_cache_misses = ple_ssd_cache_.misses();
                 const size_t ple_bytes = (size_t) n_tokens * (size_t) ple_dim_all * sizeof(float);
-                for (int r = 0; r < W; ++r) {
+                for (int r = 0; r < L; ++r) {
                     (void) hipSetDevice(ranks_[r].device_id);
                     hipStream_t dst_dma = mem_.dma_stream(r);
                     (void) hipMemcpyAsync(ranks_[r].d_ple_emb, ple_host_pinned_, ple_bytes,
@@ -1791,7 +1976,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         }
         if (use_sp_hc && !sp_active && (cfg.ple_layer < 0 || (int32_t) il >= cfg.ple_layer)) {
             sp_active = true;
-            for (int r = 0; r < W; ++r) next_hc_bf16_ready[r] = 0;
+            for (int r = 0; r < L; ++r) next_hc_bf16_ready[r] = 0;
         }
 
         // --- Sub-layer A: HC Mix (+ optional Q8-BAR AllGather for SP-HC) + Attention or GDN ---
@@ -1820,7 +2005,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
         }
 
-        std::vector<uint8_t> attn_combined_hc((size_t) W, 0);
+        std::vector<uint8_t> attn_combined_hc((size_t) L, 0);
         run_ranks([&](int r) {
             RankState & rs = ranks_[r];
             LayerWeights & lw = rs.layers[il];
@@ -2018,14 +2203,14 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             }
         });
 
-        // Direct PCIe-P2P (T=1..16), BF16 ReduceScatter (SP-HC Prefill), or BF16/FP32 RCCL AllReduce!
+        // Direct PCIe-P2P (T=1..16), Fused Dual-USB4 (T=1..16), BF16 ReduceScatter (SP-HC Prefill), or RCCL/USB4 AllReduce!
         const bool attn_sharded = use_tp &&
             ((!is_recr && ranks_[0].layers[il].w_o.ne[0] < (int64_t) (cfg.n_head * cfg.head_dim_k)) ||
              (is_recr  && ranks_[0].tp_gdn_sharded));
         bool attn_bf16_out = false;
         if (use_p2p_ar && attn_sharded) {
             const int slot = (int) il * 2;
-            for (int r = 0; r < W; ++r) {
+            for (int r = 0; r < L; ++r) {
                 RankState & rs = ranks_[r];
                 (void) hipSetDevice(rs.device_id);
                 const bool has_hc = (cfg.hc_count > 1);
@@ -2041,6 +2226,19 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     n_tokens, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r]) ? 1 : 0;
                 attn_combined_hc[r] = 1;
             }
+        } else if (use_usb4_fused && attn_sharded) {
+            RankState & rs = ranks_[0];
+            (void) hipSetDevice(rs.device_id);
+            const bool has_hc = (cfg.hc_count > 1);
+            next_hc_norm_ready[0] = comm_.usb4().fused_hc_combine_norm_q8(
+                &rs.kctx, rs.d_proj_out,
+                has_hc ? rs.d_res_hc : rs.d_x,
+                has_hc ? rs.d_hc_inject : nullptr,
+                (const float *) (has_hc ? rs.layers[il].hc_ffn_norm.ptr : rs.layers[il].post_attn_norm.ptr),
+                has_hc ? rs.d_hc_xn : rs.d_norm,
+                n_tokens, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps,
+                comm_.bf16_wire(), streams[0]) ? 1 : 0;
+            attn_combined_hc[0] = 1;
         } else if (sp_active && attn_sharded) {
             if (!use_q8_p2p_bar) {
                 run_ranks([&](int r) {
@@ -2173,7 +2371,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                               lw.w_router.type == TensorType::BF16);
                 const bool q8_live = ffn_hc_q8_ready && router_keeps_q8;
                 const bool has_shexp = (lw.w_gate_shexp.ptr && lw.w_up_shexp.ptr && lw.w_down_shexp.ptr);
-                const bool add_shexp = (!use_tp || rs.tp_shexp_sharded || r == 0);
+                const bool add_shexp = (!use_tp || rs.tp_shexp_sharded || rs.global_rank == 0);
                 const bool try_fuse_shexp = (has_shexp && add_shexp && !opts_.verbose);
                 // Fast zero-sync zero-atomic GPU MoE (+ fused Shared Expert!) or W4xQ8 INT8-WMMA Prefill!
                 const bool shexp_fused = launch_moe_ffn(
@@ -2221,7 +2419,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             }
         });
 
-        // Direct PCIe-P2P (T=1..16), BF16 ReduceScatter (SP-HC Prefill), or BF16/FP32 RCCL AllReduce!
+        // Direct PCIe-P2P (T=1..16), Fused Dual-USB4 (T=1..16), BF16 ReduceScatter (SP-HC Prefill), or RCCL/USB4 AllReduce!
         const bool ffn_sharded = use_tp &&
             ((!is_moe && ranks_[0].layers[il].w_ffn_down.ne[0] < (int64_t) cfg.n_ff) ||
              (is_moe  && ranks_[0].layers[il].w_down_exps.ne[0] < (int64_t) cfg.n_ff_exp));
@@ -2230,7 +2428,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         if (use_p2p_ar && ffn_sharded) {
             const int slot = (int) il * 2 + 1;
             const bool has_hc = (cfg.hc_count > 1);
-            for (int r = 0; r < W; ++r) {
+            for (int r = 0; r < L; ++r) {
                 RankState & rs = ranks_[r];
                 (void) hipSetDevice(rs.device_id);
                 const float * next_norm_ptr = nullptr;
@@ -2238,7 +2436,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     if (!rs.layers[il + 1].has_ple) {
                         next_norm_ptr = (const float *) (has_hc ? rs.layers[il + 1].hc_attn_norm.ptr : rs.layers[il + 1].attn_norm.ptr);
                     }
-                } else if ((r == 0 || rs.tp_lm_sharded) && (compute_all_logits || n_tokens == 1)) {
+                } else if ((rs.global_rank == 0 || rs.tp_lm_sharded) && (compute_all_logits || n_tokens == 1)) {
                     next_norm_ptr = (const float *) (has_hc ? rs.output_hc_norm.ptr : rs.output_norm.ptr);
                 }
                 next_hc_norm_ready[r] = launch_p2p_hc_combine_norm_q8(
@@ -2252,6 +2450,27 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     has_hc ? rs.d_hc_xn : rs.d_norm,
                     n_tokens, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r]) ? 1 : 0;
             }
+            ffn_combined_hc = true;
+        } else if (use_usb4_fused && ffn_sharded) {
+            RankState & rs = ranks_[0];
+            (void) hipSetDevice(rs.device_id);
+            const bool has_hc = (cfg.hc_count > 1);
+            const float * next_norm_ptr = nullptr;
+            if (il + 1 < cfg.n_layer) {
+                if (!rs.layers[il + 1].has_ple) {
+                    next_norm_ptr = (const float *) (has_hc ? rs.layers[il + 1].hc_attn_norm.ptr : rs.layers[il + 1].attn_norm.ptr);
+                }
+            } else if ((rs.global_rank == 0 || rs.tp_lm_sharded) && (compute_all_logits || n_tokens == 1)) {
+                next_norm_ptr = (const float *) (has_hc ? rs.output_hc_norm.ptr : rs.output_norm.ptr);
+            }
+            next_hc_norm_ready[0] = comm_.usb4().fused_hc_combine_norm_q8(
+                &rs.kctx, rs.d_proj_out,
+                has_hc ? rs.d_res_hc : rs.d_x,
+                has_hc ? rs.d_hc_inject : nullptr,
+                next_norm_ptr,
+                has_hc ? rs.d_hc_xn : rs.d_norm,
+                n_tokens, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps,
+                comm_.bf16_wire(), streams[0]) ? 1 : 0;
             ffn_combined_hc = true;
         } else if (sp_active && ffn_sharded) {
             if (!use_q8_p2p_bar) {
@@ -2293,7 +2512,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                         if (!rs.layers[il + 1].has_ple) {
                             next_norm_ptr = (const float *) rs.layers[il + 1].hc_attn_norm.ptr;
                         }
-                    } else if ((r == 0 || rs.tp_lm_sharded) && (compute_all_logits || n_tokens == 1)) {
+                    } else if ((rs.global_rank == 0 || rs.tp_lm_sharded) && (compute_all_logits || n_tokens == 1)) {
                         next_norm_ptr = (const float *) rs.output_hc_norm.ptr;
                     }
                     if (hc_nt <= 16 && !proj_bf16 && next_norm_ptr != nullptr &&
@@ -2355,7 +2574,6 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     //    When tp_lm_sharded is active, ALL GPUs run local LM Head + local Argmax in parallel (0 RCCL AllReduce!).
     bool need_mtp_prefill_sync = false;
     const int n_out = compute_all_logits ? n_tokens : 1;
-    const int lm_ranks = ranks_[0].tp_lm_sharded ? W : 1;
     {
         RankState & rs0 = ranks_[0];
         (void) hipSetDevice(rs0.device_id);
@@ -2381,8 +2599,9 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         }
     }
 
-    for (int r = 0; r < lm_ranks; ++r) {
+    for (int r = 0; r < L; ++r) {
         RankState & rs = ranks_[r];
+        if (rs.global_rank != 0 && !rs.tp_lm_sharded) continue;
         (void) hipSetDevice(rs.device_id);
         bool head_q8_ready = false;
         if (cfg.hc_count > 1) {
@@ -2406,9 +2625,9 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     }
 
     if (capturing_graph) {
-        std::vector<hipGraph_t> cap_graphs((size_t) W, nullptr);
+        std::vector<hipGraph_t> cap_graphs((size_t) L, nullptr);
         bool all_ok = true;
-        for (int r = 0; r < W; ++r) {
+        for (int r = 0; r < L; ++r) {
             (void) hipSetDevice(ranks_[r].device_id);
             hipError_t e1 = hipStreamEndCapture(streams[r], &cap_graphs[r]);
             if (e1 != hipSuccess || !cap_graphs[r]) {
@@ -2417,7 +2636,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             }
         }
         if (all_ok) {
-            for (int r = 0; r < W; ++r) {
+            for (int r = 0; r < L; ++r) {
                 (void) hipSetDevice(ranks_[r].device_id);
                 hipError_t e2 = hipGraphInstantiate(graph_slots[r], cap_graphs[r], nullptr, nullptr, 0);
                 if (e2 != hipSuccess || !(*graph_slots[r])) {
@@ -2426,19 +2645,19 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 }
             }
         }
-        for (int r = 0; r < W; ++r) {
+        for (int r = 0; r < L; ++r) {
             if (cap_graphs[r]) {
                 (void) hipSetDevice(ranks_[r].device_id);
                 (void) hipGraphDestroy(cap_graphs[r]);
             }
         }
         if (all_ok) {
-            for (int r = 0; r < W; ++r) {
+            for (int r = 0; r < L; ++r) {
                 (void) hipSetDevice(ranks_[r].device_id);
                 (void) hipGraphLaunch(*graph_slots[r], streams[r]);
             }
         } else {
-            for (int r = 0; r < W; ++r) {
+            for (int r = 0; r < L; ++r) {
                 if (graph_slots[r] && *graph_slots[r]) {
                     (void) hipSetDevice(ranks_[r].device_id);
                     (void) hipGraphExecDestroy(*graph_slots[r]);
@@ -2449,39 +2668,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         }
     }
 
-    out_argmax.resize((size_t) n_out);
-    if (lm_ranks == 1) {
-        (void) hipSetDevice(ranks_[0].device_id);
-        (void) hipMemcpyAsync(out_argmax.data(), ranks_[0].d_argmax_id, (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[0]);
-        (void) hipStreamSynchronize(streams[0]);
-        for (int r = 1; r < W; ++r) {
-            (void) hipSetDevice(ranks_[r].device_id);
-            (void) hipStreamSynchronize(streams[r]);
-        }
-    } else {
-        std::vector<std::vector<int32_t>> h_ids((size_t) lm_ranks, std::vector<int32_t>((size_t) n_out, 0));
-        std::vector<std::vector<float>>   h_vals((size_t) lm_ranks, std::vector<float>((size_t) n_out, -1e30f));
-        for (int r = 0; r < lm_ranks; ++r) {
-            (void) hipSetDevice(ranks_[r].device_id);
-            (void) hipMemcpyAsync(h_ids[r].data(),  ranks_[r].d_argmax_id,  (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[r]);
-            (void) hipMemcpyAsync(h_vals[r].data(), ranks_[r].d_argmax_val, (size_t) n_out * sizeof(float),   hipMemcpyDeviceToHost, streams[r]);
-        }
-        for (int r = 0; r < W; ++r) {
-            (void) hipSetDevice(ranks_[r].device_id);
-            (void) hipStreamSynchronize(streams[r]);
-        }
-        for (int t = 0; t < n_out; ++t) {
-            int best_r = 0;
-            float best_v = h_vals[0][t];
-            for (int r = 1; r < lm_ranks; ++r) {
-                if (h_vals[r][t] > best_v) {
-                    best_v = h_vals[r][t];
-                    best_r = r;
-                }
-            }
-            out_argmax[t] = h_ids[best_r][t] + (int32_t) ranks_[best_r].lm_head_vocab_offset;
-        }
-    }
+    if (!gather_argmax(n_out)) return false;
     if (do_prof) {
         (void) hipSetDevice(ranks_[0].device_id);
         ptick(p_head, t_mark);
@@ -3251,9 +3438,24 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
 
 bool InferenceEngine::copy_logits_row(int row_idx, std::vector<float> & out_logits) {
     const ModelConfig & cfg = gguf_.config();
-    const int W = (int) ranks_.size();
-    const int lm_ranks = ranks_[0].tp_lm_sharded ? W : 1;
     out_logits.resize((size_t) cfg.n_vocab);
+    if (comm_.is_usb4_distributed() && ranks_[0].tp_lm_sharded && ranks_[0].global_rank == 0) {
+        RankState & rs0 = ranks_[0];
+        const size_t v_loc = (size_t) rs0.lm_head_vocab_local;
+        (void) hipSetDevice(rs0.device_id);
+        hipStream_t st = mem_.compute_stream(0);
+        const float * src = rs0.d_logits + (size_t) row_idx * v_loc;
+        (void) hipMemcpyAsync(out_logits.data(), src, v_loc * sizeof(float), hipMemcpyDeviceToHost, st);
+        DistCmdHeader hdr{};
+        hdr.cmd  = (uint32_t) DistCmdType::FETCH_LOGITS;
+        hdr.arg0 = (int32_t) row_idx;
+        hdr.arg1 = 1;
+        if (!comm_.ctrl().send_cmd(hdr)) return false;
+        (void) hipStreamSynchronize(st);
+        return comm_.ctrl().recv_exact(out_logits.data() + v_loc, v_loc * sizeof(float));
+    }
+    const int L = (int) ranks_.size();
+    const int lm_ranks = ranks_[0].tp_lm_sharded ? L : 1;
     for (int r = 0; r < lm_ranks; ++r) {
         RankState & rs = ranks_[r];
         (void) hipSetDevice(rs.device_id);
@@ -3276,6 +3478,13 @@ bool InferenceEngine::copy_last_logits(std::vector<float> & out_logits) {
 
 void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens) {
     if (slot < 0 || slot > 1 || prefix_tokens.empty()) return;
+    if (comm_.is_usb4_distributed() && comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
+        DistCmdHeader hdr{};
+        hdr.cmd  = (uint32_t) DistCmdType::SAVE_PREFIX_CKPT;
+        hdr.arg0 = (int32_t) slot;
+        hdr.arg1 = (int32_t) prefix_tokens.size();
+        (void) comm_.ctrl().send_cmd(hdr, prefix_tokens.data(), prefix_tokens.size() * sizeof(int32_t));
+    }
     const ModelConfig & cfg = gguf_.config();
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
@@ -3301,7 +3510,7 @@ void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t
             if (!ck.ple_conv) return;
             (void) hipMemcpyAsync(ck.ple_conv, rs.ple_conv_state, rs.ple_conv_bytes, hipMemcpyDeviceToDevice, st);
         }
-        if (rs.rank == 0 && rs.has_mtp && rs.d_h_pending && cfg.hc_count > 1) {
+        if (rs.global_rank == 0 && rs.has_mtp && rs.d_h_pending && cfg.hc_count > 1) {
             const size_t h_bytes = (size_t) cfg.hc_count * (size_t) cfg.n_embd * sizeof(float);
             if (!ck.d_h_pending) ck.d_h_pending = (float *) mem_.alloc_vram(rs.device_id, h_bytes);
             if (!ck.d_h_pending) return;
@@ -3319,6 +3528,12 @@ void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t
 
 bool InferenceEngine::restore_prefix_checkpoint(int slot) {
     if (slot < 0 || slot > 1 || ckpt_tokens_[slot].empty()) return false;
+    if (comm_.is_usb4_distributed() && comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
+        DistCmdHeader hdr{};
+        hdr.cmd  = (uint32_t) DistCmdType::RESTORE_PREFIX_CKPT;
+        hdr.arg0 = (int32_t) slot;
+        (void) comm_.ctrl().send_cmd(hdr);
+    }
     const ModelConfig & cfg = gguf_.config();
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
@@ -3337,13 +3552,13 @@ bool InferenceEngine::restore_prefix_checkpoint(int slot) {
             if (!ck.ple_conv) return false;
             (void) hipMemcpyAsync(rs.ple_conv_state, ck.ple_conv, rs.ple_conv_bytes, hipMemcpyDeviceToDevice, st);
         }
-        if (rs.rank == 0 && rs.has_mtp && rs.d_h_pending && cfg.hc_count > 1) {
+        if (rs.global_rank == 0 && rs.has_mtp && rs.d_h_pending && cfg.hc_count > 1) {
             if (!ck.d_h_pending) return false;
             const size_t h_bytes = (size_t) cfg.hc_count * (size_t) cfg.n_embd * sizeof(float);
             (void) hipMemcpyAsync(rs.d_h_pending, ck.d_h_pending, h_bytes, hipMemcpyDeviceToDevice, st);
             rs.mtp_kv_pos = ckpt_mtp_kv_pos_[slot];
         }
-        if (rs.rank == 0 && rs.has_dflash2) {
+        if (rs.global_rank == 0 && rs.has_dflash2) {
             rs.dflash2.ctx_len = ckpt_dflash2_ctx_len_[slot];
         }
     }
@@ -3980,27 +4195,42 @@ bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, in
                     ++count;
                 }
             } else {
-                const int W = (int) ranks_.size();
+                const int W = comm_.world_size();
+                const int64_t v_loc = rs0.lm_head_vocab_local;
                 std::vector<std::vector<float>> shards((size_t) W);
-                for (int r = 0; r < W; ++r) {
-                    RankState & rsr = ranks_[r];
-                    shards[(size_t) r].resize((size_t) B * (size_t) rsr.lm_head_vocab_local);
-                    (void) hipSetDevice(rsr.device_id);
-                    (void) hipMemcpyAsync(shards[(size_t) r].data(), rsr.d_logits,
-                                          shards[(size_t) r].size() * sizeof(float),
-                                          hipMemcpyDeviceToHost, mem_.compute_stream(r));
-                }
-                for (int r = 0; r < W; ++r) {
-                    (void) hipSetDevice(ranks_[r].device_id);
-                    (void) hipStreamSynchronize(mem_.compute_stream(r));
+                if (comm_.is_usb4_distributed()) {
+                    shards[0].resize((size_t) B * (size_t) v_loc);
+                    shards[1].resize((size_t) B * (size_t) v_loc);
+                    (void) hipSetDevice(rs0.device_id);
+                    (void) hipMemcpyAsync(shards[0].data(), rs0.d_logits,
+                                          shards[0].size() * sizeof(float), hipMemcpyDeviceToHost, st0);
+                    DistCmdHeader hdr{};
+                    hdr.cmd  = (uint32_t) DistCmdType::FETCH_LOGITS;
+                    hdr.arg0 = 0;
+                    hdr.arg1 = (int32_t) B;
+                    if (!comm_.ctrl().send_cmd(hdr)) return false;
+                    (void) hipStreamSynchronize(st0);
+                    if (!comm_.ctrl().recv_exact(shards[1].data(), shards[1].size() * sizeof(float))) return false;
+                } else {
+                    for (int r = 0; r < W; ++r) {
+                        RankState & rsr = ranks_[r];
+                        shards[(size_t) r].resize((size_t) B * (size_t) rsr.lm_head_vocab_local);
+                        (void) hipSetDevice(rsr.device_id);
+                        (void) hipMemcpyAsync(shards[(size_t) r].data(), rsr.d_logits,
+                                              shards[(size_t) r].size() * sizeof(float),
+                                              hipMemcpyDeviceToHost, mem_.compute_stream(r));
+                    }
+                    for (int r = 0; r < W; ++r) {
+                        (void) hipSetDevice(ranks_[r].device_id);
+                        (void) hipStreamSynchronize(mem_.compute_stream(r));
+                    }
                 }
                 for (int b = 0; b < B; ++b) {
                     const int32_t tgt = batch_tgt[(size_t) b];
                     float mx = -1e30f;
                     float tgt_val = -1e30f;
                     for (int r = 0; r < W; ++r) {
-                        const int64_t v_off = ranks_[r].lm_head_vocab_offset;
-                        const int64_t v_loc = ranks_[r].lm_head_vocab_local;
+                        const int64_t v_off = (int64_t) r * v_loc;
                         const float * row = shards[(size_t) r].data() + (size_t) b * (size_t) v_loc;
                         for (int64_t i = 0; i < v_loc; ++i) {
                             if (row[i] > mx) mx = row[i];
@@ -4011,7 +4241,6 @@ bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, in
                     }
                     double sum_e = 0.0;
                     for (int r = 0; r < W; ++r) {
-                        const int64_t v_loc = ranks_[r].lm_head_vocab_local;
                         const float * row = shards[(size_t) r].data() + (size_t) b * (size_t) v_loc;
                         for (int64_t i = 0; i < v_loc; ++i) {
                             sum_e += std::exp((double) (row[i] - mx));
@@ -4031,6 +4260,98 @@ bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, in
     const double var  = (count > 1) ? std::max(0.0, (sum_nll2 / count) - mean * mean) : 0.0;
     out_ppl           = std::exp(mean);
     out_stderr        = out_ppl * std::sqrt(var / std::max(1, count));
+    return true;
+}
+
+bool InferenceEngine::run_worker_loop() {
+    if (!is_distributed_worker()) {
+        std::fprintf(stderr, "rocmfpx: run_worker_loop called on non-worker rank\n");
+        return false;
+    }
+    std::fprintf(stderr, "rocmfpx: Dual-USB4 worker rank %d ready (%s) — awaiting commands from rank 0\n",
+                 comm_.global_rank(0), comm_.transport_desc().c_str());
+
+    std::vector<int32_t> tok_buf;
+    std::vector<int32_t> dummy_arg;
+    std::vector<float>   logit_buf;
+    DistCmdHeader hdr{};
+
+    while (comm_.ctrl().recv_cmd(hdr)) {
+        switch ((DistCmdType) hdr.cmd) {
+            case DistCmdType::FORWARD: {
+                const int pos      = (int) hdr.arg0;
+                const int n_tokens = (int) hdr.arg1;
+                const bool all_log = (hdr.flags & 1u) != 0;
+                const bool fused   = (hdr.flags & 2u) != 0;
+                if (n_tokens <= 0 || n_tokens > opts_.max_batch_tokens) {
+                    std::fprintf(stderr, "rocmfpx: worker invalid FORWARD n_tokens=%d\n", n_tokens);
+                    return false;
+                }
+                tok_buf.resize((size_t) n_tokens);
+                if (!comm_.ctrl().recv_exact(tok_buf.data(), (size_t) n_tokens * sizeof(int32_t))) {
+                    std::fprintf(stderr, "rocmfpx: worker failed receiving FORWARD tokens\n");
+                    return false;
+                }
+                dist_force_usb4_fused_ = fused ? 1 : 0;
+                const bool ok = forward_chunk(tok_buf.data(), n_tokens, pos, dummy_arg, all_log);
+                dist_force_usb4_fused_ = -1;
+                if (!ok) {
+                    std::fprintf(stderr, "rocmfpx: worker forward_chunk failed at pos=%d T=%d\n", pos, n_tokens);
+                    return false;
+                }
+                break;
+            }
+            case DistCmdType::RESET_KV: {
+                reset_kv_cache();
+                break;
+            }
+            case DistCmdType::SNAPSHOT_RECR: {
+                snapshot_recurrent_state();
+                break;
+            }
+            case DistCmdType::RESTORE_RECR: {
+                restore_recurrent_state((int) hdr.arg0);
+                break;
+            }
+            case DistCmdType::SAVE_PREFIX_CKPT: {
+                const int slot = (int) hdr.arg0;
+                const int n_tok = (int) hdr.arg1;
+                if (n_tok > 0) {
+                    tok_buf.resize((size_t) n_tok);
+                    if (!comm_.ctrl().recv_exact(tok_buf.data(), (size_t) n_tok * sizeof(int32_t))) return false;
+                    save_prefix_checkpoint(slot, tok_buf);
+                }
+                break;
+            }
+            case DistCmdType::RESTORE_PREFIX_CKPT: {
+                (void) restore_prefix_checkpoint((int) hdr.arg0);
+                break;
+            }
+            case DistCmdType::FETCH_LOGITS: {
+                const int row_idx = (int) hdr.arg0;
+                const int n_rows  = (int) hdr.arg1;
+                RankState & rs0   = ranks_[0];
+                const size_t n_el = (size_t) n_rows * (size_t) rs0.lm_head_vocab_local;
+                logit_buf.resize(n_el);
+                (void) hipSetDevice(rs0.device_id);
+                hipStream_t st = mem_.compute_stream(0);
+                const float * src = rs0.d_logits + (size_t) row_idx * (size_t) rs0.lm_head_vocab_local;
+                (void) hipMemcpyAsync(logit_buf.data(), src, n_el * sizeof(float), hipMemcpyDeviceToHost, st);
+                (void) hipStreamSynchronize(st);
+                if (!comm_.ctrl().send_exact(logit_buf.data(), n_el * sizeof(float))) return false;
+                break;
+            }
+            case DistCmdType::SHUTDOWN: {
+                std::fprintf(stderr, "rocmfpx: Dual-USB4 worker rank %d received clean SHUTDOWN\n", comm_.global_rank(0));
+                return true;
+            }
+            default: {
+                std::fprintf(stderr, "rocmfpx: worker received unknown DistCmdType %u\n", hdr.cmd);
+                return false;
+            }
+        }
+    }
+    std::fprintf(stderr, "rocmfpx: Dual-USB4 worker rank %d control connection closed by coordinator\n", comm_.global_rank(0));
     return true;
 }
 
