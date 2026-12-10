@@ -41,20 +41,67 @@ rocm-smi --showproductname
 
 ### Step 2: Clone & Build
 
+First, clone the repo and (optionally) check your GPU's exact `gfxXXXX` architecture ID:
+
 ```bash
 git clone https://github.com/charlie12345/ROCmFPX-Engine.git
 cd ROCmFPX-Engine
 
-# Fast build for AMD Radeon AI PRO R9700 (gfx1201 — the currently tested target):
+# Find your GPU/APU gfx target ID:
+rocminfo | grep -m1 -E "Name:.*gfx"
+```
+
+#### Tested Build — AMD Radeon AI PRO R9700 (`gfx1201`)
+
+```bash
 cmake -S . -B build -G Ninja \
   -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
   -DCMAKE_HIP_ARCHITECTURES=gfx1201
 cmake --build build -j"$(nproc)"
 ```
 
-*(Experimental / untested on hardware: to compile a multi-arch fat binary covering RDNA2, RDNA3, Strix/Halo/Gorgon RDNA3.5, and RDNA4 all at once, replace `-DCMAKE_HIP_ARCHITECTURES=gfx1201` with `-DROCMFPX_ALL_ARCHES=ON`.)*
+#### Building for Other AMD GPUs & APUs *(Experimental — Untested on Physical Hardware)*
 
-This creates three binaries in `build/`:
+> [!NOTE]
+> Only **Radeon AI PRO R9700 (`gfx1201`)** has been tested on real hardware so far. The builds below compile native kernels for each architecture family, but have not yet been verified on physical silicon—please open an issue with your `test-rocmfpx-engine` output if you test one!
+
+- **Strix Point / Strix Halo / Gorgon APUs (`RDNA3.5`: `gfx1150`, `gfx1151`, `gfx1152`, `gfx1153`)**:
+  ```bash
+  # Pick your exact APU (Strix Point = gfx1150, Strix Halo = gfx1151, Gorgon = gfx1152/gfx1153),
+  # or build all four RDNA3.5 targets together:
+  cmake -S . -B build -G Ninja \
+    -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
+    -DCMAKE_HIP_ARCHITECTURES="gfx1150;gfx1151;gfx1152;gfx1153"
+  cmake --build build -j"$(nproc)"
+  ```
+  *APU UMA tip:* Unified-Memory APU mode (`90%` unified pool budget) is auto-detected via `hipDeviceAttributeIntegrated`. You can also force it explicitly with `--uma` (or `ROCMFPX_UMA=1`). Make sure your Linux kernel / BIOS GTT allocation exposes enough unified RAM for the model you want to load.
+
+- **RDNA3 GPUs (`RX 7900 XTX / XT / GRE`, `W7900`, `RX 7800 / 7700 / 7600`: `gfx1100`, `gfx1101`, `gfx1102`)**:
+  ```bash
+  cmake -S . -B build -G Ninja \
+    -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
+    -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1101;gfx1102"
+  cmake --build build -j"$(nproc)"
+  ```
+
+- **RDNA2 GPUs (`RX 6900 / 6800 / 6700 / 6600`, `W6800`: `gfx1030`, `gfx1031`, `gfx1032`)**:
+  ```bash
+  cmake -S . -B build -G Ninja \
+    -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
+    -DCMAKE_HIP_ARCHITECTURES="gfx1030;gfx1031;gfx1032"
+  cmake --build build -j"$(nproc)"
+  ```
+  *RDNA2 ROCm note:* Uses Wave32 hardware `sdot4` decode + `rocBLAS` FP16/BF16 prefill. Some consumer RDNA2 cards may require setting `HSA_OVERRIDE_GFX_VERSION=10.3.0` depending on your ROCm version.
+
+- **Universal Multi-Arch Fat Binary (All 12 Targets: RDNA2 + RDNA3 + Strix/Halo/Gorgon RDNA3.5 + RDNA4)**:
+  ```bash
+  cmake -S . -B build -G Ninja \
+    -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
+    -DROCMFPX_ALL_ARCHES=ON
+  cmake --build build -j"$(nproc)"
+  ```
+
+Every build produces three binaries in `build/`:
 - `build/rocmfpx-engine` — main CLI, benchmark, perplexity evaluator, OpenAI `/v1` API server, and alpha Web Dashboard
 - `build/rocmfpx-quantize` — standalone multithreaded `.safetensors` / `.gguf` quantizer & pre-swizzler
 - `build/test-rocmfpx-engine` — 9-test GPU self-test suite
