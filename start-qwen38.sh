@@ -42,6 +42,7 @@ PORT="${ROCMFPX_PORT:-8095}"
 CTX="${ROCMFPX_CTX:-65536}"
 KV_TYPE="${ROCMFPX_KV_TYPE:-q8_0}"
 BATCH="${ROCMFPX_BATCH:-1024}"
+SSD_CACHE_MB="${ROCMFPX_SSD_CACHE_MB:-6144}"
 SPEC="hybrid"
 DRAFT_ARGS=(-md "${DFLASH2_DIR}")
 SPEC_EXTRA=(--block-size 8)
@@ -91,12 +92,14 @@ while [[ $# -gt 0 ]]; do
             KV_TYPE="$2"; shift 2 ;;
         --batch)
             BATCH="$2"; shift 2 ;;
+        --ssd-cache-mb)
+            SSD_CACHE_MB="$2"; shift 2 ;;
         --block-size)
             SPEC_EXTRA=(--block-size "$2"); shift 2 ;;
         --draft-len)
             SPEC_EXTRA=(--draft-len "$2"); shift 2 ;;
         *)
-            echo "Usage: $0 [--hybrid-i4-e8|--q2] [--dflash2|--hybrid|--mtp|--none] [--lan] [--no-webui] [--devices 1,0] [--tp-split auto] [--ctx 32768] [--port 8095]" >&2
+            echo "Usage: $0 [--hybrid-i4-e8|--q2] [--dflash2|--hybrid|--mtp|--none] [--lan] [--no-webui] [--devices 1,0] [--tp-split auto] [--ctx 65536] [--ssd-cache-mb 6144] [--port 8095]" >&2
             exit 1 ;;
     esac
 done
@@ -109,6 +112,7 @@ exec "${BIN}" \
     --ctx "${CTX}" \
     --kv-type "${KV_TYPE}" \
     --batch "${BATCH}" \
+    --ssd-cache-mb "${SSD_CACHE_MB}" \
     --spec "${SPEC}" \
     "${SPEC_EXTRA[@]}" \
     --server \

@@ -343,7 +343,11 @@ void launch_dflash2_attn(const float * q_blk,
                          const float * k_blk, const float * v_blk,
                          float * out, int64_t B, int64_t ctx_len, int64_t sliding_window,
                          int64_t n_head, int64_t n_head_kv, int64_t head_dim,
-                         int64_t max_seq, float scale, hipStream_t stream);
+                         int64_t max_seq, float scale, hipStream_t stream,
+                         KernelContext * kctx = nullptr);
+void launch_apply_penalties_f32(float * logits, int64_t n_rows, int64_t vocab_local, int64_t vocab_offset,
+                                const int32_t * pen_ids, const int32_t * pen_cnts, int n_pen,
+                                float rep_pen, float pres_pen, float freq_pen, hipStream_t stream);
 void launch_topk_f32(const float * logits, int32_t * out_ids, float * out_vals,
                      int64_t n_slots, int64_t vocab_size, int top_k,
                      hipStream_t stream, KernelContext * kctx = nullptr);

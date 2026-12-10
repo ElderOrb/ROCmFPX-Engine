@@ -16,6 +16,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace rocmfpx {
@@ -149,8 +151,13 @@ struct RankState {
     float * d_logits    = nullptr; // [max_verify_T, n_vocab]
     int32_t * d_tok_ids = nullptr; // [max_batch_tokens]
     int32_t * d_pos     = nullptr; // [1] device position scalar for zero-recapture HIP Graphs!
-    int32_t * d_argmax_id  = nullptr; // [max_verify_T]
-    float *   d_argmax_val = nullptr; // [max_verify_T]
+    int32_t * d_argmax_id        = nullptr; // [max_verify_T]
+    float *   d_argmax_val       = nullptr; // [max_verify_T]
+    int32_t * d_sample_topk_ids  = nullptr; // [max_verify_T * 32] GPU Top-K sampling IDs
+    float *   d_sample_topk_vals = nullptr; // [max_verify_T * 32] GPU Top-K sampling logits
+    int32_t * d_pen_ids          = nullptr; // [pen_cap] unique generated token IDs for GPU penalty pass
+    int32_t * d_pen_cnts         = nullptr; // [pen_cap] unique generated token counts
+    int       pen_cap            = 0;
 
     // Full-model HIP Graph cache for T=1 decode & T=2..16 speculative verification!
     hipGraphExec_t graph_exec_t1          = nullptr;
@@ -404,7 +411,7 @@ public:
     // Built-in / external blk.40 / blk.48 MTP & DFlash2 neural draft helpers
     bool has_mtp() const { return !ranks_.empty() && ranks_[0].has_mtp; }
     bool has_dflash2() const { return !ranks_.empty() && ranks_[0].has_dflash2; }
-    bool dflash2_inject_context(int pos_start, int n_new);
+    bool dflash2_inject_context(int pos_start, int n_new, int skip_head = 0);
     bool mtp_forward_batch(const int32_t * token_ids, const float * d_h_seq, int n_tokens, int pos,
                            bool compute_logits, int32_t * out_top2_id = nullptr, float * out_top2_val = nullptr,
                            float * d_h_out = nullptr);
@@ -429,9 +436,14 @@ public:
 
 private:
     bool forward_chunk(const int32_t * token_ids, int n_tokens, int pos,
-                       std::vector<int32_t> & out_argmax, bool compute_all_logits);
+                       std::vector<int32_t> & out_argmax, bool compute_all_logits,
+                       int dflash2_keep_from = 0);
     bool copy_logits_row(int row_idx, std::vector<float> & out_logits);
     bool copy_last_logits(std::vector<float> & out_logits);
+    bool fetch_gpu_topk_rows(int n_rows, int top_k_fetch,
+                             const SamplingParams & sp,
+                             const std::unordered_map<int32_t, int> & gen_counts,
+                             std::vector<std::vector<std::pair<int32_t, float>>> & out_rows);
     void save_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens);
     bool restore_prefix_checkpoint(int slot);
     void prefetch_ple_for_token(const std::vector<int32_t> & prev_hist, int32_t tok);
