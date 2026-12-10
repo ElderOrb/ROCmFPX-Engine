@@ -1003,10 +1003,15 @@ public:
             strip_lead_nl_ = true;
             return true;
         }
-        if (state_ == ST_CONTENT && id_tc_start_ >= 0 && tok_id == id_tc_start_) {
+        if ((state_ == ST_CONTENT || state_ == ST_THINK) && id_tc_start_ >= 0 && tok_id == id_tc_start_) {
+            const bool was_think = (state_ == ST_THINK);
             if (!flush_utf8_pending(true)) return false;
             if (!pending_.empty()) {
-                if (!emit_content(pending_)) return false;
+                if (was_think) {
+                    if (!emit_reasoning(pending_)) return false;
+                } else {
+                    if (!emit_content(pending_)) return false;
+                }
                 pending_.clear();
             }
             enter_tool_call();
@@ -1334,17 +1339,28 @@ private:
         if (s.empty()) return true;
         if (state_ == ST_THINK) {
             pending_ += s;
-            const std::string tag = "</think>";
-            size_t pos = pending_.find(tag);
-            if (pos != std::string::npos) {
-                if (!emit_reasoning(pending_.substr(0, pos))) return false;
-                std::string rest = pending_.substr(pos + tag.size());
+            const std::string tag    = "</think>";
+            const std::string tc_tag = is_minicpm5_ ? "<function name=\"" : "<tool_call>\n<function=";
+            size_t pos_th = pending_.find(tag);
+            size_t pos_tc = pending_.find(tc_tag);
+            if (pos_th != std::string::npos && (pos_tc == std::string::npos || pos_th <= pos_tc)) {
+                if (!emit_reasoning(pending_.substr(0, pos_th))) return false;
+                std::string rest = pending_.substr(pos_th + tag.size());
                 pending_.clear();
                 state_ = ST_CONTENT;
                 strip_lead_nl_ = true;
                 return process_text(rest);
             }
-            const size_t hold = partial_tag_suffix(pending_, tag);
+            if (pos_tc != std::string::npos) {
+                if (!emit_reasoning(pending_.substr(0, pos_tc))) return false;
+                const size_t skip = is_minicpm5_ ? 0 : std::strlen("<tool_call>");
+                std::string rest = pending_.substr(pos_tc + skip);
+                pending_.clear();
+                enter_tool_call();
+                return process_text(rest);
+            }
+            const size_t hold = std::max(partial_tag_suffix(pending_, tag),
+                                         partial_tag_suffix(pending_, tc_tag));
             if (pending_.size() > hold) {
                 const size_t emit_n = pending_.size() - hold;
                 if (!emit_reasoning(pending_.substr(0, emit_n))) return false;
