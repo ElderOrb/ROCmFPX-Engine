@@ -258,23 +258,59 @@ private:
 inline std::string json_escape_inner(const std::string & s) {
     std::string out;
     out.reserve(s.size() + 16);
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b";  break;
-            case '\f': out += "\\f";  break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:
-                if (c < 0x20u) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned) c);
-                    out += buf;
-                } else {
-                    out.push_back((char) c);
-                }
+    const size_t n = s.size();
+    for (size_t i = 0; i < n; ) {
+        const unsigned char c = (unsigned char) s[i];
+        if (c < 0x80u) {
+            switch (c) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b";  break;
+                case '\f': out += "\\f";  break;
+                case '\n': out += "\\n";  break;
+                case '\r': out += "\\r";  break;
+                case '\t': out += "\\t";  break;
+                default:
+                    if (c < 0x20u) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned) c);
+                        out += buf;
+                    } else {
+                        out.push_back((char) c);
+                    }
+            }
+            ++i;
+            continue;
+        }
+        // Validate UTF-8 multibyte sequences so partial BPE byte-tokens never emit invalid UTF-8 JSON.
+        size_t len = 0;
+        if (c >= 0xC2u && c <= 0xDFu && i + 1 < n) {
+            const unsigned char c1 = (unsigned char) s[i + 1];
+            if ((c1 & 0xC0u) == 0x80u) len = 2;
+        } else if (c >= 0xE0u && c <= 0xEFu && i + 2 < n) {
+            const unsigned char c1 = (unsigned char) s[i + 1];
+            const unsigned char c2 = (unsigned char) s[i + 2];
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u &&
+                !(c == 0xE0u && c1 < 0xA0u) && !(c == 0xEDu && c1 >= 0xA0u)) {
+                len = 3;
+            }
+        } else if (c >= 0xF0u && c <= 0xF4u && i + 3 < n) {
+            const unsigned char c1 = (unsigned char) s[i + 1];
+            const unsigned char c2 = (unsigned char) s[i + 2];
+            const unsigned char c3 = (unsigned char) s[i + 3];
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u &&
+                !(c == 0xF0u && c1 < 0x90u) && !(c == 0xF4u && c1 > 0x8Fu)) {
+                len = 4;
+            }
+        }
+        if (len > 0) {
+            out.append(s, i, len);
+            i += len;
+        } else {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned) c);
+            out += buf;
+            ++i;
         }
     }
     return out;

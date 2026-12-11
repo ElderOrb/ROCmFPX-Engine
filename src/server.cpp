@@ -3040,6 +3040,229 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             return;
         }
 
+        // Exact model BPE tokenizer helper (for scientific log-likelihood evaluation & token boundary alignment)
+        if (req.method == "POST" && (req.path == "/v1/tokenize" || req.path == "/tokenize")) {
+            Json body;
+            JsonParser jp(req.body);
+            if (!jp.parse(body) || !body.is_obj()) {
+                send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
+                ::close(cfd);
+                return;
+            }
+            const std::string text = body.str_or("content", body.str_or("text", body.str_or("prompt", "")));
+            const bool add_special = body.bool_or("add_special", false);
+            const std::vector<int32_t> ids = engine.tokenizer().encode(text, add_special);
+            Json arr = Json::make_arr();
+            arr.arr.reserve(ids.size());
+            for (int32_t id : ids) arr.arr.push_back(Json::make_num((double) id));
+            Json out = Json::make_obj();
+            out.set("tokens", std::move(arr));
+            out.set("count", Json::make_num((double) ids.size()));
+            send_json_response(cfd, 200, "OK", json_dump(out), cors_origin);
+            ::close(cfd);
+            return;
+        }
+
+        // Standard OpenAI /v1/completions endpoint (supports echo=true, logprobs, max_tokens=0 for lm-evaluation-harness!)
+        if (req.method == "POST" && (req.path == "/v1/completions" || req.path == "/completions")) {
+            Json body;
+            JsonParser jp(req.body);
+            if (!jp.parse(body) || !body.is_obj()) {
+                send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
+                ::close(cfd);
+                return;
+            }
+
+            const std::string req_model = body.str_or("model", opts.model_alias);
+            const bool echo             = body.bool_or("echo", false);
+            const bool add_bos          = body.bool_or("add_special_tokens", false);
+            int max_tokens = 16;
+            if (const Json * jm = body.get("max_tokens"); jm && jm->is_num()) {
+                max_tokens = std::max(0, std::min((int) jm->nval, engine.max_seq_len() - 32));
+            }
+            bool want_logprobs = false;
+            if (const Json * jl = body.get("logprobs")) {
+                if (jl->is_num() && jl->nval >= 0) want_logprobs = true;
+                else if (jl->is_bool() && jl->bval) want_logprobs = true;
+            }
+
+            const SimpleTokenizer & tok = engine.tokenizer();
+            struct PromptItem {
+                std::vector<int32_t> tokens;
+                std::string          text;
+                int                  eval_from = 1;
+            };
+            std::vector<PromptItem> items;
+            auto parse_prompt_node = [&](const Json & node) -> bool {
+                PromptItem pi;
+                if (node.is_str()) {
+                    pi.text   = node.sval;
+                    pi.tokens = tok.encode(pi.text, add_bos);
+                    items.push_back(std::move(pi));
+                    return true;
+                }
+                if (node.is_arr() && !node.arr.empty() && node.arr[0].is_num()) {
+                    pi.tokens.reserve(node.arr.size());
+                    for (const auto & v : node.arr) {
+                        if (!v.is_num()) return false;
+                        pi.tokens.push_back((int32_t) v.nval);
+                    }
+                    pi.text = tok.decode(pi.tokens);
+                    items.push_back(std::move(pi));
+                    return true;
+                }
+                return false;
+            };
+            const Json * jp_node = body.get("prompt");
+            bool prompt_ok = false;
+            if (jp_node) {
+                if (jp_node->is_str()) {
+                    prompt_ok = parse_prompt_node(*jp_node);
+                } else if (jp_node->is_arr() && !jp_node->arr.empty()) {
+                    if (jp_node->arr[0].is_num()) {
+                        prompt_ok = parse_prompt_node(*jp_node);
+                    } else {
+                        prompt_ok = true;
+                        for (const auto & elem : jp_node->arr) {
+                            if (!parse_prompt_node(elem)) { prompt_ok = false; break; }
+                        }
+                    }
+                }
+            }
+            if (!prompt_ok || items.empty()) {
+                send_json_response(cfd, 400, "Bad Request",
+                                   "{\"error\":{\"message\":\"prompt must be a string, token array, or list of prompts\"}}",
+                                   cors_origin);
+                ::close(cfd);
+                return;
+            }
+            if (const Json * jef = body.get("eval_from")) {
+                if (jef->is_num()) {
+                    for (auto & it : items) it.eval_from = std::max(1, (int) jef->nval);
+                } else if (jef->is_arr() && jef->arr.size() == items.size()) {
+                    for (size_t i = 0; i < items.size(); ++i) {
+                        if (jef->arr[i].is_num()) items[i].eval_from = std::max(1, (int) jef->arr[i].nval);
+                    }
+                }
+            }
+
+            const int64_t created = unix_now_s();
+            const uint64_t seq    = ++req_seq;
+            char cid_buf[64];
+            std::snprintf(cid_buf, sizeof(cid_buf), "cmpl-rocmfpx-%lld-%llu",
+                          (long long) created, (unsigned long long) seq);
+
+            Json choices = Json::make_arr();
+            int total_prompt_toks = 0;
+            int total_comp_toks   = 0;
+
+            std::lock_guard<std::mutex> lk(gpu_mtx);
+            for (size_t ci = 0; ci < items.size(); ++ci) {
+                auto & pi = items[ci];
+                if ((int) pi.tokens.size() >= engine.max_seq_len() - 16) {
+                    send_json_response(cfd, 400, "Bad Request",
+                                       "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}", cors_origin);
+                    ::close(cfd);
+                    return;
+                }
+                total_prompt_toks += (int) pi.tokens.size();
+
+                std::vector<int32_t> all_toks = pi.tokens;
+                std::string gen_text;
+                std::string finish_reason = "length";
+                if (max_tokens > 0) {
+                    SamplingParams sp;
+                    sp.temperature  = (float) body.num_or("temperature", 0.0);
+                    sp.top_p        = (float) body.num_or("top_p", 1.0);
+                    sp.top_k        = (int) body.int_or("top_k", 0);
+                    sp.seed         = (uint64_t) std::max<int64_t>(0, body.int_or("seed", 0));
+                    sp.cache_prompt = body.bool_or("cache_prompt", false);
+                    RunMetrics m;
+                    const bool gok = engine.generate_tokens(
+                        pi.tokens, max_tokens, sp, m,
+                        [&](int32_t tid, const std::string & piece) -> bool {
+                            all_toks.push_back(tid);
+                            gen_text += piece;
+                            return true;
+                        });
+                    if (!gok) {
+                        send_json_response(cfd, 500, "Internal Server Error",
+                                           "{\"error\":{\"message\":\"Completion generation failed\"}}", cors_origin);
+                        ::close(cfd);
+                        return;
+                    }
+                    total_comp_toks += m.generated_tokens;
+                    finish_reason = m.finish_reason;
+                }
+
+                Json choice = Json::make_obj();
+                choice.set("index", Json::make_num((double) ci));
+                choice.set("text", Json::make_str(echo ? (pi.text + gen_text) : gen_text));
+                choice.set("finish_reason", Json::make_str(finish_reason));
+
+                if (want_logprobs) {
+                    const int ef = echo ? pi.eval_from : std::max(1, (int) pi.tokens.size());
+                    InferenceEngine::TokenLogprobResult lpr;
+                    if (!engine.eval_token_logprobs(all_toks, ef, lpr)) {
+                        send_json_response(cfd, 500, "Internal Server Error",
+                                           "{\"error\":{\"message\":\"Logprob evaluation failed\"}}", cors_origin);
+                        ::close(cfd);
+                        return;
+                    }
+                    const size_t start_i = echo ? 0 : pi.tokens.size();
+                    Json j_toks = Json::make_arr();
+                    Json j_lps  = Json::make_arr();
+                    Json j_tops = Json::make_arr();
+                    Json j_offs = Json::make_arr();
+                    int byte_off = 0;
+                    for (size_t k = 0; k < start_i; ++k) byte_off += (int) tok.decode_token(all_toks[k]).size();
+                    for (size_t k = start_i; k < all_toks.size(); ++k) {
+                        const std::string piece = tok.decode_token(all_toks[k]);
+                        j_toks.arr.push_back(Json::make_str(piece));
+                        j_offs.arr.push_back(Json::make_num((double) byte_off));
+                        byte_off += (int) piece.size();
+                        const float lp = lpr.logprobs[k];
+                        if (std::isfinite(lp)) {
+                            j_lps.arr.push_back(Json::make_num((double) lp));
+                            Json top_obj = Json::make_obj();
+                            if (lpr.top_ids[k] >= 0 && std::isfinite(lpr.top_logprobs[k])) {
+                                top_obj.set(tok.decode_token(lpr.top_ids[k]), Json::make_num((double) lpr.top_logprobs[k]));
+                            }
+                            j_tops.arr.push_back(std::move(top_obj));
+                        } else {
+                            j_lps.arr.push_back(Json::make_null());
+                            j_tops.arr.push_back(Json::make_null());
+                        }
+                    }
+                    Json lp_obj = Json::make_obj();
+                    lp_obj.set("tokens", std::move(j_toks));
+                    lp_obj.set("token_logprobs", std::move(j_lps));
+                    lp_obj.set("top_logprobs", std::move(j_tops));
+                    lp_obj.set("text_offset", std::move(j_offs));
+                    choice.set("logprobs", std::move(lp_obj));
+                } else {
+                    choice.set("logprobs", Json::make_null());
+                }
+                choices.arr.push_back(std::move(choice));
+            }
+
+            Json usage = Json::make_obj();
+            usage.set("prompt_tokens", Json::make_num((double) total_prompt_toks));
+            usage.set("completion_tokens", Json::make_num((double) total_comp_toks));
+            usage.set("total_tokens", Json::make_num((double) (total_prompt_toks + total_comp_toks)));
+
+            Json resp = Json::make_obj();
+            resp.set("id", Json::make_str(cid_buf));
+            resp.set("object", Json::make_str("text_completion"));
+            resp.set("created", Json::make_num((double) created));
+            resp.set("model", Json::make_str(req_model));
+            resp.set("choices", std::move(choices));
+            resp.set("usage", std::move(usage));
+            send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin);
+            ::close(cfd);
+            return;
+        }
+
         send_json_response(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Not found\"}}");
         ::close(cfd);
     };

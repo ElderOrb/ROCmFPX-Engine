@@ -2292,16 +2292,74 @@ bool test_rocmfp6_wmma_hc320_hybrid_shexp_and_df2_inject_graph(int dev) {
         (void) hipFree(d_pos);
     }
 
+    // 5. Sharded FP64 Logprob Kernel (launch_logprobs_shard_f32: 1-shard & 2-shard TP LM head vs exact CPU FP64!)
+    double max_lp_err = 1.0;
+    bool   lp_top_exact = false;
+    {
+        const int64_t B = 6, V_loc = 4096, V = V_loc * 2;
+        std::vector<float> h_logits((size_t) (B * V));
+        std::vector<int32_t> h_tgts((size_t) B);
+        for (float & v : h_logits) v = 6.0f * ud(rng);
+        for (int64_t b = 0; b < B; ++b) {
+            h_tgts[(size_t) b] = (int32_t) ((b % 2 == 0) ? (b * 317 + 5) : (V_loc + b * 419 + 11));
+        }
+        float * d_l0 = nullptr, * d_l1 = nullptr, * d_st0 = nullptr, * d_st1 = nullptr;
+        int32_t * d_tgt = nullptr;
+        (void) hipMalloc(&d_l0,  (size_t) (B * V_loc) * 4);
+        (void) hipMalloc(&d_l1,  (size_t) (B * V_loc) * 4);
+        (void) hipMalloc(&d_st0, (size_t) (B * 4) * 4);
+        (void) hipMalloc(&d_st1, (size_t) (B * 4) * 4);
+        (void) hipMalloc(&d_tgt, (size_t) B * 4);
+        std::vector<float> s0((size_t) (B * V_loc)), s1((size_t) (B * V_loc));
+        for (int64_t b = 0; b < B; ++b) {
+            std::memcpy(s0.data() + b * V_loc, h_logits.data() + b * V, (size_t) V_loc * 4);
+            std::memcpy(s1.data() + b * V_loc, h_logits.data() + b * V + V_loc, (size_t) V_loc * 4);
+        }
+        (void) hipMemcpy(d_l0, s0.data(), s0.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_l1, s1.data(), s1.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_tgt, h_tgts.data(), h_tgts.size() * 4, hipMemcpyHostToDevice);
+        launch_logprobs_shard_f32(d_l0, d_tgt, d_st0, B, V_loc, 0, st);
+        launch_logprobs_shard_f32(d_l1, d_tgt, d_st1, B, V_loc, V_loc, st);
+        (void) hipStreamSynchronize(st);
+        std::vector<float> h0((size_t) (B * 4)), h1((size_t) (B * 4));
+        (void) hipMemcpy(h0.data(), d_st0, h0.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(h1.data(), d_st1, h1.size() * 4, hipMemcpyDeviceToHost);
+
+        max_lp_err = 0.0;
+        lp_top_exact = true;
+        for (int64_t b = 0; b < B; ++b) {
+            const float * row = h_logits.data() + b * V;
+            float r_max = -1e30f; int32_t r_top = 0;
+            for (int64_t i = 0; i < V; ++i) { if (row[i] > r_max) { r_max = row[i]; r_top = (int32_t) i; } }
+            double r_sum = 0.0;
+            for (int64_t i = 0; i < V; ++i) r_sum += std::exp((double) (row[i] - r_max));
+            const double r_lp = (double) row[h_tgts[(size_t) b]] - ((double) r_max + std::log(r_sum));
+
+            int32_t t0 = 0, t1 = 0;
+            std::memcpy(&t0, &h0[(size_t) (b * 4 + 3)], 4);
+            std::memcpy(&t1, &h1[(size_t) (b * 4 + 3)], 4);
+            const float   g_max = std::max(h0[(size_t) (b * 4 + 0)], h1[(size_t) (b * 4 + 0)]);
+            const int32_t g_top = (h0[(size_t) (b * 4 + 0)] >= h1[(size_t) (b * 4 + 0)]) ? t0 : t1;
+            const float   g_tgt = (h_tgts[(size_t) b] < V_loc) ? h0[(size_t) (b * 4 + 2)] : h1[(size_t) (b * 4 + 2)];
+            const double  g_sum = (double) h0[(size_t) (b * 4 + 1)] * std::exp((double) (h0[(size_t) (b * 4 + 0)] - g_max))
+                                + (double) h1[(size_t) (b * 4 + 1)] * std::exp((double) (h1[(size_t) (b * 4 + 0)] - g_max));
+            const double  g_lp  = (double) g_tgt - ((double) g_max + std::log(g_sum));
+            max_lp_err = std::max(max_lp_err, std::abs(g_lp - r_lp));
+            if (g_top != r_top) lp_top_exact = false;
+        }
+        (void) hipFree(d_l0); (void) hipFree(d_l1); (void) hipFree(d_st0); (void) hipFree(d_st1); (void) hipFree(d_tgt);
+    }
+
     kctx.destroy();
     (void) hipStreamDestroy(st);
 
     const bool ok = (rel_fp6_nw4 < 1e-4 && rel_fp6_k4 < 1e-4 && rel_i4_k4 < 1e-4 && rel_fp6_lut < 1e-4 &&
                      rel_hc_fp6_wmma < 1e-2 && rel_hc_fp6_port < 1e-2 && rel_hc_i4_wmma < 1e-2 &&
                      rel_moe_asym1 < 5e-3 && rel_moe_asym2 < 5e-3 &&
-                     rel_df2_inj < 1e-6);
-    std::printf("  FP6_WMMA(16K=%.2e K4=%.2e I4_K4=%.2e SWAR=%.2e) | HC320(FP6_W=%.2e FP6_P=%.2e I4_W=%.2e) | AsymShexp(384=%.2e 256=%.2e) | DF2_InjG=%.2e | %s\n",
+                     rel_df2_inj < 1e-6 && max_lp_err < 1e-5 && lp_top_exact);
+    std::printf("  FP6_WMMA(16K=%.2e K4=%.2e I4_K4=%.2e SWAR=%.2e) | HC320(FP6_W=%.2e FP6_P=%.2e I4_W=%.2e) | AsymShexp(384=%.2e 256=%.2e) | DF2_InjG=%.2e | LPShard=%.2e | %s\n",
                 rel_fp6_nw4, rel_fp6_k4, rel_i4_k4, rel_fp6_lut, rel_hc_fp6_wmma, rel_hc_fp6_port, rel_hc_i4_wmma,
-                rel_moe_asym1, rel_moe_asym2, rel_df2_inj, ok ? "PASS" : "FAIL");
+                rel_moe_asym1, rel_moe_asym2, rel_df2_inj, max_lp_err, ok ? "PASS" : "FAIL");
     return ok;
 }
 

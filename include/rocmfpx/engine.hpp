@@ -424,6 +424,16 @@ public:
     bool eval_perplexity(const std::string & path, int n_chunks, int chunk_len,
                          double & out_ppl, double & out_stderr, double & out_ms, int & out_scored_tokens);
 
+    struct TokenLogprobResult {
+        std::vector<float>   logprobs;     // size == tokens.size(); [0..eval_from-1] are NaN, [eval_from..] hold exact log P(tok[i] | tok[0..i-1])
+        std::vector<int32_t> top_ids;      // size == tokens.size(); argmax token ID predicted for position i
+        std::vector<float>   top_logprobs; // size == tokens.size(); log P(top_ids[i] | tok[0..i-1])
+        double               elapsed_ms = 0.0;
+    };
+
+    // Exact FP64-accumulated per-token log-probabilities for /v1/completions (echo + logprobs) & lm-evaluation-harness.
+    bool eval_token_logprobs(const std::vector<int32_t> & tokens, int eval_from, TokenLogprobResult & out);
+
     // Snapshot & restore recurrent GDN/PLE states for exact zero-replay speculative rollback.
     void snapshot_recurrent_state();
     void restore_recurrent_state(int step_idx = -1);

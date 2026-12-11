@@ -15304,6 +15304,79 @@ void launch_nll_from_logits_f32(const float * logits, const int32_t * targets, f
                        logits, targets, out_nll, n_tokens, vocab_size);
 }
 
+static __global__ void k_logprobs_shard_f32(const float * __restrict__ logits,
+                                            const int32_t * __restrict__ targets,
+                                            float * __restrict__ out_stats4,
+                                            int64_t n_tokens, int64_t vocab_local,
+                                            int64_t vocab_offset) {
+    const int64_t tok = blockIdx.x;
+    if (tok >= n_tokens) return;
+    const float * row = logits + tok * vocab_local;
+    float   mx  = -1e30f;
+    int32_t mid = 0;
+    for (int64_t i = threadIdx.x; i < vocab_local; i += blockDim.x) {
+        const float v = row[i];
+        if (v > mx) { mx = v; mid = (int32_t) i; }
+    }
+    __shared__ float   s_val[32];
+    __shared__ int32_t s_idx[32];
+#pragma unroll
+    for (int off = WAVE_SIZE / 2; off > 0; off >>= 1) {
+        const float   ov = __shfl_down(mx,  off, WAVE_SIZE);
+        const int32_t oi = __shfl_down(mid, off, WAVE_SIZE);
+        if (ov > mx || (ov == mx && oi < mid)) { mx = ov; mid = oi; }
+    }
+    if ((threadIdx.x & 31) == 0) {
+        s_val[threadIdx.x >> 5] = mx;
+        s_idx[threadIdx.x >> 5] = mid;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const int nw = blockDim.x >> 5;
+        float   v  = (threadIdx.x < nw) ? s_val[threadIdx.x] : -1e30f;
+        int32_t id = (threadIdx.x < nw) ? s_idx[threadIdx.x] : 0;
+#pragma unroll
+        for (int off = WAVE_SIZE / 2; off > 0; off >>= 1) {
+            const float   ov = __shfl_down(v,  off, WAVE_SIZE);
+            const int32_t oi = __shfl_down(id, off, WAVE_SIZE);
+            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+        }
+        if (threadIdx.x == 0) { s_val[0] = v; s_idx[0] = id; }
+    }
+    __syncthreads();
+    const float   m_max = s_val[0];
+    const int32_t m_id  = s_idx[0];
+
+    double sum_e = 0.0;
+    for (int64_t i = threadIdx.x; i < vocab_local; i += blockDim.x) {
+        sum_e += exp((double) (row[i] - m_max));
+    }
+    __shared__ double s_sum[256];
+    s_sum[threadIdx.x] = sum_e;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const int32_t tid = targets[tok];
+        const int64_t loc = (int64_t) tid - vocab_offset;
+        const float tgt_l = (loc >= 0 && loc < vocab_local) ? row[loc] : -1e30f;
+        out_stats4[tok * 4 + 0] = m_max;
+        out_stats4[tok * 4 + 1] = (float) s_sum[0];
+        out_stats4[tok * 4 + 2] = tgt_l;
+        out_stats4[tok * 4 + 3] = __int_as_float((int) (vocab_offset + (int64_t) m_id));
+    }
+}
+
+void launch_logprobs_shard_f32(const float * logits, const int32_t * targets, float * out_stats4,
+                               int64_t n_tokens, int64_t vocab_local, int64_t vocab_offset,
+                               hipStream_t stream) {
+    if (n_tokens <= 0) return;
+    hipLaunchKernelGGL(k_logprobs_shard_f32, dim3((uint32_t) n_tokens), dim3(256), 0, stream,
+                       logits, targets, out_stats4, n_tokens, vocab_local, vocab_offset);
+}
+
 // -----------------------------------------------------------------------------
 // 14d. DFlash2 Block-Diffusion Drafter Kernels
 // -----------------------------------------------------------------------------

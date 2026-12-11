@@ -4823,6 +4823,159 @@ bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, in
     return true;
 }
 
+bool InferenceEngine::eval_token_logprobs(const std::vector<int32_t> & tokens, int eval_from,
+                                          TokenLogprobResult & out) {
+    out.logprobs.clear();
+    out.top_ids.clear();
+    out.top_logprobs.clear();
+    out.elapsed_ms = 0.0;
+    if (ranks_.empty()) return false;
+    const int N = (int) tokens.size();
+    if (N == 0) return true;
+    if (N > opts_.max_seq_len) return false;
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    out.logprobs.assign((size_t) N, qnan);
+    out.top_ids.assign((size_t) N, -1);
+    out.top_logprobs.assign((size_t) N, qnan);
+    if (N == 1) return true;
+
+    const int ef = std::max(1, std::min(eval_from, N));
+    if (ef >= N) return true;
+
+    const double t0 = now_ms();
+    reset_kv_cache();
+
+    std::vector<int32_t> batch_in;
+    std::vector<int32_t> batch_tgt;
+    std::vector<int32_t> dummy_arg;
+
+    // 1. Fast prefill of unscored prefix tokens [0 .. ef - 2] (skipping DFlash2 injection).
+    if (ef > 1) {
+        const int pfx_end = ef - 1;
+        const int max_b   = std::max(1, opts_.max_batch_tokens);
+        for (int p0 = 0; p0 < pfx_end; p0 += max_b) {
+            const int nb = std::min(max_b, pfx_end - p0);
+            batch_in.assign(tokens.begin() + p0, tokens.begin() + p0 + nb);
+            if (!forward_tokens(batch_in, p0, dummy_arg, /*compute_all_logits=*/false,
+                                /*total_prefill_end=*/N + 4096)) {
+                reset_kv_cache();
+                return false;
+            }
+        }
+    }
+
+    // 2. Score tokens [ef .. N - 1] in chunks of up to 32 (matching max_verify_T d_logits capacity).
+    const int W = comm_.world_size();
+    RankState & rs0 = ranks_[0];
+    const int n_used_ranks = (rs0.tp_lm_sharded && !comm_.is_usb4_distributed()) ? (int) ranks_.size() : 1;
+    std::vector<std::vector<float>> h_stats((size_t) n_used_ranks, std::vector<float>(32 * 4, 0.0f));
+
+    for (int j = ef - 1; j < N - 1; j += 32) {
+        const int B = std::min(32, (N - 1) - j);
+        batch_in.assign(tokens.begin() + j, tokens.begin() + j + B);
+        batch_tgt.assign(tokens.begin() + j + 1, tokens.begin() + j + 1 + B);
+        if (!forward_tokens(batch_in, j, dummy_arg, /*compute_all_logits=*/true)) {
+            reset_kv_cache();
+            return false;
+        }
+
+        if (!rs0.tp_lm_sharded || !comm_.is_usb4_distributed()) {
+            for (int r = 0; r < n_used_ranks; ++r) {
+                RankState & rsr = ranks_[r];
+                hipStream_t st  = mem_.compute_stream(r);
+                const int64_t v_loc = rsr.lm_head_vocab_local;
+                const int64_t v_off = rsr.tp_lm_sharded ? (int64_t) r * v_loc : 0;
+                (void) hipSetDevice(rsr.device_id);
+                (void) hipMemcpyAsync(rsr.d_argmax_id, batch_tgt.data(), (size_t) B * sizeof(int32_t),
+                                      hipMemcpyHostToDevice, st);
+                launch_logprobs_shard_f32(rsr.d_logits, rsr.d_argmax_id, rsr.d_sample_topk_vals,
+                                          B, v_loc, v_off, st);
+                (void) hipMemcpyAsync(h_stats[(size_t) r].data(), rsr.d_sample_topk_vals,
+                                      (size_t) B * 4 * sizeof(float), hipMemcpyDeviceToHost, st);
+            }
+            for (int r = 0; r < n_used_ranks; ++r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                (void) hipStreamSynchronize(mem_.compute_stream(r));
+            }
+            for (int b = 0; b < B; ++b) {
+                const int32_t tgt = batch_tgt[(size_t) b];
+                float   g_max = -1e30f;
+                int32_t g_top = 0;
+                float   g_tgt = 0.0f;
+                for (int r = 0; r < n_used_ranks; ++r) {
+                    const float * st4 = h_stats[(size_t) r].data() + b * 4;
+                    int32_t top_id_r = 0;
+                    std::memcpy(&top_id_r, &st4[3], sizeof(int32_t));
+                    if (st4[0] > g_max || (st4[0] == g_max && top_id_r < g_top)) {
+                        g_max = st4[0];
+                        g_top = top_id_r;
+                    }
+                    const int64_t v_loc = ranks_[r].lm_head_vocab_local;
+                    const int64_t v_off = ranks_[r].tp_lm_sharded ? (int64_t) r * v_loc : 0;
+                    if (tgt >= v_off && tgt < v_off + v_loc) g_tgt = st4[2];
+                }
+                double sum_e = 0.0;
+                for (int r = 0; r < n_used_ranks; ++r) {
+                    const float * st4 = h_stats[(size_t) r].data() + b * 4;
+                    sum_e += (double) st4[1] * std::exp((double) (st4[0] - g_max));
+                }
+                const double log_z = (double) g_max + std::log(std::max(sum_e, 1e-300));
+                out.logprobs[(size_t) (j + 1 + b)]     = (float) ((double) g_tgt - log_z);
+                out.top_ids[(size_t) (j + 1 + b)]      = g_top;
+                out.top_logprobs[(size_t) (j + 1 + b)] = (float) ((double) g_max - log_z);
+            }
+        } else {
+            // Dual-USB4 distributed sharded LM head fallback via FETCH_LOGITS + exact FP64 reduction
+            const int64_t v_loc = rs0.lm_head_vocab_local;
+            hipStream_t st0 = mem_.compute_stream(0);
+            std::vector<std::vector<float>> shards((size_t) W);
+            shards[0].resize((size_t) B * (size_t) v_loc);
+            shards[1].resize((size_t) B * (size_t) v_loc);
+            (void) hipSetDevice(rs0.device_id);
+            (void) hipMemcpyAsync(shards[0].data(), rs0.d_logits, shards[0].size() * sizeof(float),
+                                  hipMemcpyDeviceToHost, st0);
+            DistCmdHeader hdr{};
+            hdr.cmd  = (uint32_t) DistCmdType::FETCH_LOGITS;
+            hdr.arg0 = 0;
+            hdr.arg1 = (int32_t) B;
+            if (!comm_.ctrl().send_cmd(hdr)) { reset_kv_cache(); return false; }
+            (void) hipStreamSynchronize(st0);
+            if (!comm_.ctrl().recv_exact(shards[1].data(), shards[1].size() * sizeof(float))) {
+                reset_kv_cache();
+                return false;
+            }
+            for (int b = 0; b < B; ++b) {
+                const int32_t tgt = batch_tgt[(size_t) b];
+                float   g_max = -1e30f;
+                int32_t g_top = 0;
+                float   g_tgt = -1e30f;
+                for (int r = 0; r < W; ++r) {
+                    const int64_t v_off = (int64_t) r * v_loc;
+                    const float * row   = shards[(size_t) r].data() + (size_t) b * (size_t) v_loc;
+                    for (int64_t i = 0; i < v_loc; ++i) {
+                        if (row[i] > g_max) { g_max = row[i]; g_top = (int32_t) (v_off + i); }
+                    }
+                    if (tgt >= v_off && tgt < v_off + v_loc) g_tgt = row[tgt - v_off];
+                }
+                double sum_e = 0.0;
+                for (int r = 0; r < W; ++r) {
+                    const float * row = shards[(size_t) r].data() + (size_t) b * (size_t) v_loc;
+                    for (int64_t i = 0; i < v_loc; ++i) sum_e += std::exp((double) (row[i] - g_max));
+                }
+                const double log_z = (double) g_max + std::log(std::max(sum_e, 1e-300));
+                out.logprobs[(size_t) (j + 1 + b)]     = (float) ((double) g_tgt - log_z);
+                out.top_ids[(size_t) (j + 1 + b)]      = g_top;
+                out.top_logprobs[(size_t) (j + 1 + b)] = (float) ((double) g_max - log_z);
+            }
+        }
+    }
+
+    reset_kv_cache();
+    out.elapsed_ms = now_ms() - t0;
+    return true;
+}
+
 bool InferenceEngine::run_worker_loop() {
     if (!is_distributed_worker()) {
         std::fprintf(stderr, "rocmfpx: run_worker_loop called on non-worker rank\n");

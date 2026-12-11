@@ -364,5 +364,10 @@ void launch_top2_f32(const float * logits, int32_t * out_ids2, float * out_vals2
 // Exact FP32 Cross-Entropy Negative Log-Likelihood per token for built-in Perplexity eval.
 void launch_nll_from_logits_f32(const float * logits, const int32_t * targets, float * out_nll,
                                 int64_t n_tokens, int64_t vocab_size, hipStream_t stream);
+// Exact per-rank FP64 log-sum-exp & argmax summary for /v1/completions logprobs (single-GPU & TP-sharded LM head).
+// Writes 4 floats per token to out_stats4[tok*4 + 0..3]: {local_max, local_sum_exp, tgt_logit, int_as_float(global_top_id)}.
+void launch_logprobs_shard_f32(const float * logits, const int32_t * targets, float * out_stats4,
+                               int64_t n_tokens, int64_t vocab_local, int64_t vocab_offset,
+                               hipStream_t stream);
 
 } // namespace rocmfpx
