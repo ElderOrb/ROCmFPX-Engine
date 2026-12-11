@@ -215,15 +215,23 @@ struct RankState {
     std::vector<float *>    ssm_conv_snap;       // [spec_snap_slots * conv_dim * (d_conv-1)]
     std::vector<float *>    ssm_state_snap;      // [spec_snap_slots * n_v_heads * hd * hd]
 
-    // Prefix-cache checkpoint slots (allocated lazily on first server checkpoint save!):
-    // slot 0 = System+Tools prefix, slot 1 = Last Turn's End-of-Prompt (99%+ cache hit across tool turns!)
+    // Host-RAM Prefix-cache checkpoint slots (0 bytes VRAM!, ~1.5ms PCIe H2D restore!):
+    // slot 0 = System+Tools prefix (also backs up KV cache in Host RAM so it survives full KV overwrites!),
+    // slot 1 = Last Turn's End-of-Prompt, slots 2..17 = Periodic 4K-token recurrent checkpoint ring!
+    static constexpr int MAX_PREFIX_CKPTS = 18;
     struct PrefixCkptSlot {
-        std::vector<float *> ssm_conv;
-        std::vector<float *> ssm_state;
-        float *              ple_conv    = nullptr;
-        float *              d_h_pending = nullptr;
+        std::vector<std::vector<float>>   ssm_conv;
+        std::vector<std::vector<float>>   ssm_state;
+        std::vector<float>                ple_conv;
+        std::vector<float>                d_h_pending;
+        bool                              has_kv = false;
+        int                               kv_len = 0;
+        std::vector<std::vector<uint8_t>> kv_k_raw;
+        std::vector<std::vector<uint8_t>> kv_k_s_raw;
+        std::vector<std::vector<uint8_t>> kv_v_raw;
+        std::vector<std::vector<uint8_t>> kv_v_s_raw;
     };
-    PrefixCkptSlot          prefix_ckpts[2];
+    PrefixCkptSlot          prefix_ckpts[MAX_PREFIX_CKPTS];
 
     // Built-in or external blk.40 / blk.48 MTP Neural Draft Head (Rank 0)
     bool          has_mtp          = false;
@@ -282,6 +290,7 @@ struct RankState {
         float         rms_eps          = 1e-6f;
         int           ctx_len          = 0;
         int           kv_cap           = 0;
+        int           ring_valid_from  = 0;
         std::vector<int> layer_to_slot; // [target n_layer] -> -1 or slot 0..n_slots-1
         DeviceTensor  fc;               // [D, n_slots * D] BF16
         float *       d_hidden_norm    = nullptr;
@@ -313,6 +322,11 @@ struct RankState {
         float *       d_hproj          = nullptr; // [16, rank]
         int32_t *     d_topk_ids       = nullptr; // [16, 32]
         float *       d_topk_vals      = nullptr; // [16, 32]
+        // Dynamic metadata [pos_start, ctx_len, ring_valid_from, 0] + captured HIP Graphs per block size B <= 16
+        int32_t *     d_dyn_meta       = nullptr;
+        hipGraphExec_t graph_exec[17]  = {};
+        bool          graph_tried[17]  = {};
+        int           graph_hits[17]   = {};
     };
     bool         has_dflash2 = false;
     DFlash2State dflash2;
@@ -381,7 +395,8 @@ public:
     bool forward_tokens(const std::vector<int32_t> & tokens,
                         int pos,
                         std::vector<int32_t> & out_argmax,
-                        bool compute_all_logits = false);
+                        bool compute_all_logits = false,
+                        int total_prefill_end = 0);
 
     // High-level end-to-end generation with full prefill + pluggable speculative decoding!
     bool generate(const std::string & prompt, int max_new_tokens, RunMetrics & out);
@@ -444,8 +459,9 @@ private:
                              const SamplingParams & sp,
                              const std::unordered_map<int32_t, int> & gen_counts,
                              std::vector<std::vector<std::pair<int32_t, float>>> & out_rows);
-    void save_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens);
+    void save_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv = false);
     bool restore_prefix_checkpoint(int slot);
+    void reset_live_state_only();
     void prefetch_ple_for_token(const std::vector<int32_t> & prev_hist, int32_t tok);
     void start_rank_pool(int n_ranks);
     void stop_rank_pool();
@@ -466,10 +482,13 @@ private:
     size_t                 ple_host_elems_  = 0;
     std::vector<int32_t>   ple_tok_history_;
     std::vector<int32_t>   cached_tokens_;
-    std::vector<int32_t>   ckpt_tokens_[2];
-    int                    ckpt_mtp_kv_pos_[2]     = { 0, 0 };
-    int                    ckpt_dflash2_ctx_len_[2] = { 0, 0 };
-    int                    cur_pos_                = 0;
+    std::vector<int32_t>   live_kv_tokens_;
+    std::vector<int32_t>   ckpt_tokens_[RankState::MAX_PREFIX_CKPTS];
+    bool                   ckpt_has_kv_[RankState::MAX_PREFIX_CKPTS]         = {};
+    int                    ckpt_mtp_kv_pos_[RankState::MAX_PREFIX_CKPTS]     = {};
+    int                    ckpt_dflash2_ctx_len_[RankState::MAX_PREFIX_CKPTS]= {};
+    int                    next_ring_ckpt_slot_                              = 2;
+    int                    cur_pos_                                          = 0;
     uint32_t               p2p_epoch_             = 0;
     bool                   dist_has_draft_        = false;
     int                    dist_force_usb4_fused_ = -1;

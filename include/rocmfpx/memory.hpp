@@ -97,16 +97,24 @@ private:
     uint64_t hits_       = 0;
     uint64_t misses_     = 0;
 
-    // Persistent zero-spawn NVMe I/O worker pool
+    // Persistent zero-spawn work-stealing NVMe I/O worker pool (16 threads -> QD=16!)
     std::vector<std::thread> workers_;
     std::mutex               pool_mtx_;
     std::condition_variable  pool_cv_;
     std::condition_variable  pool_done_cv_;
     const MissReq *          cur_misses_  = nullptr;
     size_t                   cur_count_   = 0;
+    std::atomic<size_t>      cur_next_{ 0 };
     uint64_t                 cur_gen_     = 0;
     int                      active_cnt_  = 0;
     bool                     stop_flag_   = false;
+
+    // Non-blocking background async NVMe page-cache prefetch pool (zero lock contention with LRU!)
+    std::vector<std::thread> pf_workers_;
+    std::mutex               pf_mtx_;
+    std::condition_variable  pf_cv_;
+    std::vector<uint64_t>    pf_offsets_;
+    bool                     pf_stop_     = false;
 };
 
 // 3-tier hybrid allocator + load-time AMD preswizzler + async DMA prefetch manager.

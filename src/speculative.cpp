@@ -78,10 +78,12 @@ std::vector<int32_t> SpeculativeEngine::ngram_suffix_search(const std::vector<in
     size_t copy_max = std::min((size_t) max_m, cur_len - (match_pos + n));
     if (copy_max < std::min((size_t) min_n, (size_t) max_m)) return out;
 
-    // Snap truncated tail matches to clean tile-aligned buckets ({3, 7, 15, 31}).
+    // Snap truncated tail matches to clean tile-aligned buckets ({3, 7, 12, 15, 31}) so
+    // code-edit N-gram bursts emit K=12..15 tokens/round while keeping verify HIP Graph count minimal!
     if (copy_max < (size_t) max_m && max_m >= 7) {
         if (copy_max >= 31)      copy_max = 31;
         else if (copy_max >= 15) copy_max = 15;
+        else if (copy_max >= 12) copy_max = 12;
         else if (copy_max >= 7)  copy_max = 7;
         else if (copy_max >= 3)  copy_max = 3;
         else return out;

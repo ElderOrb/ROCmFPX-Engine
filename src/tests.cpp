@@ -8,6 +8,7 @@
 #include "rocmfpx/usb4.hpp"
 
 #include <hip/hip_runtime.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1585,6 +1586,322 @@ bool test_gqa12_dflash2_splitkv_and_gpu_topk_parity(int dev_id) {
     return ok;
 }
 
+bool test_splitkv_fa2_dflash2_graph_nvme_and_ngram12(int dev) {
+    std::printf("[TEST 13] Split-KV Incremental FA2 + DFlash2 HIP Graph + Parallel NVMe Cache + Hybrid N-Gram K=12/15\n");
+    (void) hipSetDevice(dev);
+    hipStream_t st = nullptr;
+    (void) hipStreamCreate(&st);
+    KernelContext kctx;
+    if (!kctx.init(dev, 4096ull * 4096ull, 4096ull * 2560ull, st)) {
+        std::printf("  FAIL: KernelContext::init\n");
+        (void) hipStreamDestroy(st);
+        return false;
+    }
+
+    std::mt19937 rng(78901);
+    std::normal_distribution<float> nd(0.0f, 0.3f);
+
+    // 1. Split-KV Incremental FA2 (GQA=12, D=256, pos_start=2048 -> n_splits=16 at T=80 & n_splits=8 at T=120!)
+    double rel_sp16_f16 = 1.0, rel_sp16_q8 = 1.0, rel_sp8_q8 = 1.0;
+    {
+        const int64_t H = 12, Hkv = 1, D = 256, pos0 = 2048, T1 = 80, T2 = 120;
+        const int64_t max_seq = pos0 + T1 + T2 + 64;
+        const int64_t T_tot = pos0 + T1 + T2;
+        const float scale = 1.0f / std::sqrt((float) D);
+
+        std::vector<float> h_q((size_t) (T_tot * H * D)), h_k((size_t) (T_tot * Hkv * D)), h_v((size_t) (T_tot * Hkv * D));
+        for (auto & x : h_q) x = nd(rng);
+        for (auto & x : h_k) x = nd(rng);
+        for (auto & x : h_v) x = nd(rng);
+
+        float * d_q = nullptr, * d_k = nullptr, * d_v = nullptr, * d_of16 = nullptr, * d_oq8 = nullptr;
+        uint16_t * d_kf16 = nullptr, * d_vf16 = nullptr, * d_ks = nullptr, * d_vs = nullptr;
+        int8_t * d_kq = nullptr, * d_vq = nullptr;
+        (void) hipMalloc(&d_q,    h_q.size() * 4);
+        (void) hipMalloc(&d_k,    h_k.size() * 4);
+        (void) hipMalloc(&d_v,    h_v.size() * 4);
+        (void) hipMalloc(&d_of16, h_q.size() * 4);
+        (void) hipMalloc(&d_oq8,  h_q.size() * 4);
+        (void) hipMalloc(&d_kf16, (size_t) (Hkv * max_seq * D) * 2);
+        (void) hipMalloc(&d_vf16, (size_t) (Hkv * max_seq * D) * 2);
+        (void) hipMalloc(&d_kq,   (size_t) (Hkv * max_seq * D));
+        (void) hipMalloc(&d_vq,   (size_t) (Hkv * max_seq * D));
+        (void) hipMalloc(&d_ks,   (size_t) (Hkv * max_seq * (D / 32)) * 2);
+        (void) hipMalloc(&d_vs,   (size_t) (Hkv * max_seq * (D / 32)) * 2);
+
+        (void) hipMemcpy(d_q, h_q.data(), h_q.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_k, h_k.data(), h_k.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_v, h_v.data(), h_v.size() * 4, hipMemcpyHostToDevice);
+
+        // Populate historical KV [0..T_tot) with rope_dim=0 (pure store)
+        launch_rope_and_kv_store(d_q, d_k, d_v, d_kf16, d_vf16, T_tot, 0, H, Hkv, D, 0, 10000.0f, max_seq, st);
+        launch_rope_and_kv_store_q8(d_q, d_k, d_v, d_kq, d_ks, d_vq, d_vs, T_tot, 0, H, Hkv, D, 0, 10000.0f, max_seq, st);
+
+        // Incremental turn 1: T1=80 at pos0=2048 -> base_blks = ceil(80*12/128) = 8 -> n_splits = 16!
+        launch_flash_attention(d_q + pos0 * H * D, d_kf16, d_vf16, d_of16 + pos0 * H * D,
+                               T1, pos0, H, Hkv, D, max_seq, scale, st, nullptr, &kctx);
+        launch_flash_attention_q8(d_q + pos0 * H * D, d_kq, d_ks, d_vq, d_vs, d_oq8 + pos0 * H * D,
+                                  T1, pos0, H, Hkv, D, max_seq, scale, st, nullptr, &kctx);
+        // Incremental turn 2: T2=120 at pos0+T1=2128 -> base_blks = ceil(120*12/128) = 12 -> n_splits = 8!
+        launch_flash_attention_q8(d_q + (pos0 + T1) * H * D, d_kq, d_ks, d_vq, d_vs, d_oq8 + (pos0 + T1) * H * D,
+                                  T2, pos0 + T1, H, Hkv, D, max_seq, scale, st, nullptr, &kctx);
+        (void) hipStreamSynchronize(st);
+
+        std::vector<float> o_f16(h_q.size()), o_q8(h_q.size());
+        (void) hipMemcpy(o_f16.data(), d_of16, o_f16.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(o_q8.data(),  d_oq8,  o_q8.size() * 4,  hipMemcpyDeviceToHost);
+
+        auto eval_positions = [&](const std::vector<int64_t> & qs, const std::vector<float> & got) -> double {
+            double num = 0.0, den = 0.0;
+            std::vector<double> sc((size_t) T_tot);
+            for (int64_t q_pos : qs) {
+                for (int64_t h = 0; h < H; ++h) {
+                    const float * qr = h_q.data() + (size_t) (q_pos * H + h) * D;
+                    double mx = -1e30;
+                    for (int64_t k = 0; k <= q_pos; ++k) {
+                        const float * kr = h_k.data() + (size_t) k * D;
+                        double dot = 0.0;
+                        for (int64_t d = 0; d < D; ++d) dot += (double) qr[d] * (double) kr[d];
+                        sc[(size_t) k] = dot * (double) scale;
+                        if (sc[(size_t) k] > mx) mx = sc[(size_t) k];
+                    }
+                    double sum = 0.0;
+                    for (int64_t k = 0; k <= q_pos; ++k) { sc[(size_t) k] = std::exp(sc[(size_t) k] - mx); sum += sc[(size_t) k]; }
+                    const double inv = 1.0 / sum;
+                    for (int64_t d = 0; d < D; ++d) {
+                        double ref = 0.0;
+                        for (int64_t k = 0; k <= q_pos; ++k) ref += sc[(size_t) k] * (double) h_v[(size_t) (k * D + d)];
+                        ref *= inv;
+                        const double diff = (double) got[(size_t) ((q_pos * H + h) * D + d)] - ref;
+                        num += diff * diff;
+                        den += ref * ref;
+                    }
+                }
+            }
+            return std::sqrt(num / std::max(den, 1e-12));
+        };
+
+        const std::vector<int64_t> check1 = { pos0 + 0, pos0 + 10, pos0 + 11, pos0 + 63, pos0 + 64, pos0 + T1 - 1 };
+        const std::vector<int64_t> check2 = { pos0 + T1 + 0, pos0 + T1 + 11, pos0 + T1 + 64, pos0 + T1 + T2 - 1 };
+        rel_sp16_f16 = eval_positions(check1, o_f16);
+        rel_sp16_q8  = eval_positions(check1, o_q8);
+        rel_sp8_q8   = eval_positions(check2, o_q8);
+
+        (void) hipFree(d_q); (void) hipFree(d_k); (void) hipFree(d_v);
+        (void) hipFree(d_of16); (void) hipFree(d_oq8);
+        (void) hipFree(d_kf16); (void) hipFree(d_vf16);
+        (void) hipFree(d_kq); (void) hipFree(d_vq); (void) hipFree(d_ks); (void) hipFree(d_vs);
+    }
+
+    // 2. DFlash2 HIP Graph Capture + Multi-State Replay (d_pos + d_ctx_meta across ctx=0, 1500, 4300, & post-rewind!)
+    double rel_df2_graph_max = 1.0;
+    {
+        const int64_t B = 8, H = 32, Hkv = 8, D = 128, win = 2048, max_seq = 4096;
+        const float scale = 1.0f / std::sqrt((float) D);
+        std::vector<float> h_q0((size_t) (B * H * D)), h_k0((size_t) (B * Hkv * D)), h_vb((size_t) (B * Hkv * D));
+        std::vector<float> h_qn((size_t) D, 1.0f), h_kn((size_t) D, 1.0f);
+        std::vector<uint16_t> h_kc((size_t) (Hkv * max_seq * D)), h_vc((size_t) (Hkv * max_seq * D));
+        for (auto & x : h_q0) x = nd(rng);
+        for (auto & x : h_k0) x = nd(rng);
+        for (auto & x : h_vb) x = nd(rng);
+        for (size_t i = 0; i < h_kc.size(); ++i) {
+            const __half hk = __float2half(nd(rng));
+            const __half hv = __float2half(nd(rng));
+            std::memcpy(&h_kc[i], &hk, 2);
+            std::memcpy(&h_vc[i], &hv, 2);
+        }
+
+        float * d_q = nullptr, * d_k = nullptr, * d_v = nullptr, * d_qn = nullptr, * d_kn = nullptr;
+        float * d_o_graph = nullptr, * d_o_ref = nullptr;
+        uint16_t * d_kc = nullptr, * d_vc = nullptr;
+        int32_t * d_meta = nullptr;
+        (void) hipMalloc(&d_q,       h_q0.size() * 4);
+        (void) hipMalloc(&d_k,       h_k0.size() * 4);
+        (void) hipMalloc(&d_v,       h_vb.size() * 4);
+        (void) hipMalloc(&d_qn,      h_qn.size() * 4);
+        (void) hipMalloc(&d_kn,      h_kn.size() * 4);
+        (void) hipMalloc(&d_o_graph, h_q0.size() * 4);
+        (void) hipMalloc(&d_o_ref,   h_q0.size() * 4);
+        (void) hipMalloc(&d_kc,      h_kc.size() * 2);
+        (void) hipMalloc(&d_vc,      h_vc.size() * 2);
+        (void) hipMalloc(&d_meta,    4 * sizeof(int32_t));
+        (void) hipMemcpy(d_v,  h_vb.data(), h_vb.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_qn, h_qn.data(), h_qn.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_kn, h_kn.data(), h_kn.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_kc, h_kc.data(), h_kc.size() * 2, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_vc, h_vc.data(), h_vc.size() * 2, hipMemcpyHostToDevice);
+
+        // Capture ONE HIP Graph reading [pos, ctx_len, min_ctx] dynamically from d_meta!
+        hipGraph_t gr = nullptr;
+        hipGraphExec_t gre = nullptr;
+        (void) hipStreamSynchronize(st);
+        if (hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+            launch_dflash2_qk_norm_rope(d_q, d_k, d_qn, d_kn, B, 0, H, Hkv, D, 1000000.0f, 1e-6f, st, d_meta);
+            launch_dflash2_attn(d_q, d_kc, d_vc, d_k, d_v, d_o_graph, B, 0, win, H, Hkv, D, max_seq, scale, st, &kctx, d_meta + 1);
+            if (hipStreamEndCapture(st, &gr) == hipSuccess && gr) {
+                (void) hipGraphInstantiate(&gre, gr, nullptr, nullptr, 0);
+                (void) hipGraphDestroy(gr);
+            }
+        }
+
+        if (gre) {
+            rel_df2_graph_max = 0.0;
+            struct Case { int32_t pos; int32_t ctx; int32_t min_ctx; };
+            const Case cases[] = {
+                { 0,    0,    0    }, // Empty context (block-only)
+                { 1500, 1500, 0    }, // Normal sliding window
+                { 4300, 4300, 204  }, // Ring-wrapped context > max_seq
+                { 4300, 4300, 4290 }, // Post-rewind partial ring validity (must ignore stale < 4290!)
+            };
+            std::vector<float> o_g(h_q0.size()), o_r(h_q0.size());
+            for (const auto & cs : cases) {
+                int32_t hm[4] = { cs.pos, cs.ctx, cs.min_ctx, 0 };
+                (void) hipMemcpyAsync(d_meta, hm, 4 * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void) hipMemcpyAsync(d_q, h_q0.data(), h_q0.size() * 4, hipMemcpyHostToDevice, st);
+                (void) hipMemcpyAsync(d_k, h_k0.data(), h_k0.size() * 4, hipMemcpyHostToDevice, st);
+                (void) hipGraphLaunch(gre, st);
+                (void) hipMemcpyAsync(o_g.data(), d_o_graph, o_g.size() * 4, hipMemcpyDeviceToHost, st);
+                (void) hipStreamSynchronize(st);
+
+                // Eager non-split reference with identical d_ctx_meta
+                (void) hipMemcpyAsync(d_q, h_q0.data(), h_q0.size() * 4, hipMemcpyHostToDevice, st);
+                (void) hipMemcpyAsync(d_k, h_k0.data(), h_k0.size() * 4, hipMemcpyHostToDevice, st);
+                launch_dflash2_qk_norm_rope(d_q, d_k, d_qn, d_kn, B, cs.pos, H, Hkv, D, 1000000.0f, 1e-6f, st, nullptr);
+                launch_dflash2_attn(d_q, d_kc, d_vc, d_k, d_v, d_o_ref, B, cs.ctx, win, H, Hkv, D, max_seq, scale, st, nullptr, d_meta + 1);
+                (void) hipMemcpyAsync(o_r.data(), d_o_ref, o_r.size() * 4, hipMemcpyDeviceToHost, st);
+                (void) hipStreamSynchronize(st);
+
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < o_r.size(); ++i) {
+                    const double d = (double) o_g[i] - (double) o_r[i];
+                    num += d * d;
+                    den += (double) o_r[i] * (double) o_r[i];
+                }
+                rel_df2_graph_max = std::max(rel_df2_graph_max, std::sqrt(num / std::max(den, 1e-12)));
+            }
+            (void) hipGraphExecDestroy(gre);
+        }
+        (void) hipFree(d_q); (void) hipFree(d_k); (void) hipFree(d_v);
+        (void) hipFree(d_qn); (void) hipFree(d_kn);
+        (void) hipFree(d_o_graph); (void) hipFree(d_o_ref);
+        (void) hipFree(d_kc); (void) hipFree(d_vc); (void) hipFree(d_meta);
+    }
+
+    // 3. Parallel Work-Stealing SsdRowCache + Async Background Prefetch (bit-exact across misses, dupes & evictions!)
+    bool nvme_cache_ok = false;
+    {
+        char tmp_path[] = "/tmp/rocmfpx_ssd_test_XXXXXX";
+        const int fd = ::mkstemp(tmp_path);
+        if (fd >= 0) {
+            constexpr size_t N_ROWS = 2048;
+            constexpr size_t ROW_B  = 256;
+            std::vector<uint8_t> blob(N_ROWS * ROW_B);
+            for (size_t r = 0; r < N_ROWS; ++r) {
+                for (size_t b = 0; b < ROW_B; ++b) {
+                    blob[r * ROW_B + b] = (uint8_t) ((r * 131u + b * 17u + (r >> 3)) & 0xFFu);
+                }
+            }
+            size_t wr = 0;
+            while (wr < blob.size()) {
+                ssize_t n = ::write(fd, blob.data() + wr, blob.size() - wr);
+                if (n <= 0) break;
+                wr += (size_t) n;
+            }
+            if (wr == blob.size()) {
+                SsdRowCache cache;
+                // Capacity = 1024 rows (< 2048) to exercise LRU eviction + work-stealing on 3-miss and 512-miss batches!
+                if (cache.init(fd, 0, ROW_B, 1024 * ROW_B)) {
+                    bool ok_io = true;
+                    // Async prefetch a set of rows first
+                    std::vector<uint64_t> pf_ids = { 5, 17, 1024, 1999, 777 };
+                    cache.prefetch_rows(pf_ids.data(), pf_ids.size());
+                    // Small batch (3 unique misses + 1 duplicate) -> tests misses.size() >= 2 work-stealing!
+                    std::vector<uint64_t> b1 = { 5, 17, 5, 1024 };
+                    std::vector<const void *> p1(b1.size(), nullptr);
+                    cache.get_rows_batch(b1.data(), b1.size(), p1.data());
+                    for (size_t i = 0; i < b1.size(); ++i) {
+                        if (!p1[i] || std::memcmp(p1[i], blob.data() + b1[i] * ROW_B, ROW_B) != 0) ok_io = false;
+                    }
+                    // Large batch (640 rows with duplicates) -> tests 16-worker parallel read
+                    std::vector<uint64_t> b2;
+                    for (size_t i = 0; i < 640; ++i) b2.push_back((i * 7 + 3) % N_ROWS);
+                    std::vector<const void *> p2(b2.size(), nullptr);
+                    cache.get_rows_batch(b2.data(), b2.size(), p2.data());
+                    for (size_t i = 0; i < b2.size(); ++i) {
+                        if (!p2[i] || std::memcmp(p2[i], blob.data() + b2[i] * ROW_B, ROW_B) != 0) ok_io = false;
+                    }
+                    // Eviction batch (900 new rows > remaining slots) -> forces LRU eviction & re-read
+                    std::vector<uint64_t> b3;
+                    for (size_t i = 0; i < 900; ++i) b3.push_back((1100 + i) % N_ROWS);
+                    std::vector<const void *> p3(b3.size(), nullptr);
+                    cache.get_rows_batch(b3.data(), b3.size(), p3.data());
+                    for (size_t i = 0; i < b3.size(); ++i) {
+                        if (!p3[i] || std::memcmp(p3[i], blob.data() + b3[i] * ROW_B, ROW_B) != 0) ok_io = false;
+                    }
+                    nvme_cache_ok = ok_io && (cache.misses() > 1000) && (cache.hits() >= 1);
+                }
+            }
+            ::close(fd);
+            ::unlink(tmp_path);
+        }
+    }
+
+    // 4. Hybrid N-Gram K=12 & K=15 Bucket-Snapped Code-Edit Proposals
+    bool ngram12_ok = false;
+    {
+        SpecConfig sc;
+        sc.mode = SpecMode::HYBRID;
+        sc.ngram_n = 3;
+        sc.ngram_m = 31;
+        SpeculativeEngine eng(sc);
+
+        // Build history with a 13-token tail after a 3-token match -> must snap cleanly to K=12!
+        std::vector<int32_t> h12 = { 100, 101, 102 };
+        for (int i = 0; i < 13; ++i) h12.push_back(500 + i); // 13 tokens available after {100,101,102}
+        h12.push_back(999);
+        h12.push_back(100);
+        h12.push_back(101);
+        // last_token = 102 -> matches {100,101,102} at index 0; remaining tail = 16 -> Wait: 13 + 3 = 16!
+        // Put the match near the end so exact available tail is 13 tokens -> must snap to 12!
+        std::vector<int32_t> h_exact13 = { 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 };
+        // Match {7,8,9} at idx 0: cur_len=16, copy_max = 16 - 3 = 13 -> snaps to 12!
+        // Make history end with {7, 8} and last_token = 9 so cur_len - (match_pos + 3) = 13:
+        h_exact13.clear();
+        h_exact13.push_back(7); h_exact13.push_back(8); h_exact13.push_back(9);
+        for (int i = 0; i < 11; ++i) h_exact13.push_back(200 + i);
+        h_exact13.push_back(7); h_exact13.push_back(8);
+        // cur_len = 3 + 11 + 2 = 16; match_pos = 0; copy_max = 16 - 3 = 13 -> snaps cleanly to 12!
+        DraftProposal p12 = eng.propose(h_exact13, 9);
+
+        // Now 20 tokens available -> snaps cleanly to 15!
+        std::vector<int32_t> h_exact20 = { 7, 8, 9 };
+        for (int i = 0; i < 18; ++i) h_exact20.push_back(300 + i);
+        h_exact20.push_back(7); h_exact20.push_back(8);
+        // cur_len = 23; copy_max = 20 -> snaps cleanly to 15!
+        DraftProposal p15 = eng.propose(h_exact20, 9);
+
+        // Verify exact 12-token acceptance + bonus token!
+        std::vector<int32_t> oracle13 = p12.tokens;
+        oracle13.push_back(8888);
+        SpecVerifyResult vr = eng.verify(p12, oracle13);
+
+        ngram12_ok = (p12.source == SpecMode::NGRAM && p12.tokens.size() == 12 &&
+                      p15.source == SpecMode::NGRAM && p15.tokens.size() == 15 &&
+                      vr.n_accepted == 12 && vr.accepted_tokens.size() == 13 &&
+                      vr.accepted_tokens.back() == 8888);
+    }
+
+    kctx.destroy();
+    (void) hipStreamDestroy(st);
+
+    const bool ok = (rel_sp16_f16 < 2e-3 && rel_sp16_q8 < 1.5e-2 && rel_sp8_q8 < 1.5e-2 &&
+                     rel_df2_graph_max < 1e-4 && nvme_cache_ok && ngram12_ok);
+    std::printf("  SplitFA2(16s F16=%.2e Q8=%.2e | 8s Q8=%.2e) | DF2_Graph(4ctx)=%.2e | NVMe_WS=%s | Ngram12/15=%s | %s\n",
+                rel_sp16_f16, rel_sp16_q8, rel_sp8_q8, rel_df2_graph_max,
+                nvme_cache_ok ? "EXACT" : "FAIL", ngram12_ok ? "PASS" : "FAIL", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1605,6 +1922,7 @@ int main() {
     ok &= test_usb4_transport_and_hip_graph(test_dev);
     ok &= test_universal_jinja_chat_templates();
     ok &= test_gqa12_dflash2_splitkv_and_gpu_topk_parity(test_dev);
+    ok &= test_splitkv_fa2_dflash2_graph_nvme_and_ngram12(test_dev);
     std::printf("\n=== ROCmFPX Engine Self-Test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

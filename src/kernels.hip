@@ -5907,7 +5907,11 @@ __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __res
                                                               const uint16_t * __restrict__ v_scales,
                                                               float * __restrict__ out,
                                                               int64_t pos_start, int64_t n_tokens,
-                                                              int64_t n_head, int64_t max_seq, float scale) {
+                                                              int64_t n_head, int64_t max_seq, float scale,
+                                                              int n_splits = 1,
+                                                              float * __restrict__ split_m = nullptr,
+                                                              float * __restrict__ split_l = nullptr,
+                                                              float * __restrict__ split_o = nullptr) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     static_assert(GQA >= 1, "GQA must be >= 1");
 
@@ -5915,6 +5919,7 @@ __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __res
     // Exact 128-row global Q packing: 100% WMMA utilization for EVERY GQA (including GQA=12 and GQA=6!).
     const int64_t q_blk0 = (int64_t) (gridDim.x - 1u - blockIdx.x) * 128;
     const int64_t h_kv   = (int64_t) blockIdx.y;
+    const int     sp     = (int) blockIdx.z;
     const int     lane   = (int) threadIdx.x; // 0..31
     const int     warp   = (int) threadIdx.y; // 0..7
     const int     tid    = warp * 32 + lane;  // 0..255
@@ -5933,6 +5938,17 @@ __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __res
     const int64_t t_max       = min((q_blk0 + 127) / GQA, max((int64_t) 0, n_tokens - 1));
     const int64_t kv_blk_end  = min(pos_start + t_max + 1, max_seq);
     const int64_t kv_full_lim = pos_start + t_min; // For k0 + 64 <= kv_full_lim, ALL 64 keys are strictly causal!
+
+    // Optional Split-KV FlashDecoding along K (64-token aligned tiles) to saturate all 64 CUs on incremental prefills!
+    int64_t k_beg = 0;
+    int64_t k_end = kv_blk_end;
+    if (n_splits > 1) {
+        const int64_t n_tiles = (kv_blk_end + 63) / 64;
+        const int64_t t_beg   = (n_tiles * sp) / n_splits;
+        const int64_t t_end   = (n_tiles * (sp + 1)) / n_splits;
+        k_beg = t_beg * 64;
+        k_end = min(kv_blk_end, t_end * 64);
+    }
 
     const rfp_f32x8_wy z8 = { 0, 0, 0, 0, 0, 0, 0, 0 };
     const uint4        z4 = make_uint4(0u, 0u, 0u, 0u);
@@ -5972,7 +5988,7 @@ __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __res
     const int r0_k   = tid >> 5;        // 0..7
     const int r_pair = (tid >> 5) * 2;  // 0, 2, 4, 6, 8, 10, 12, 14
 
-    for (int64_t k0 = 0; k0 < kv_blk_end; k0 += 64) {
+    for (int64_t k0 = k_beg; k0 < k_end; k0 += 64) {
         const bool is_full = (k0 + 64 <= kv_full_lim);
 
         // Step A: Coalesced load of K[k0..k0+63, 0..255] straight into XOR-swizzled FP16 s_kv.K!
@@ -6048,7 +6064,7 @@ __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __res
         const float m_loc = fmaxf(fmaxf(max8(s0), max8(s1)), fmaxf(max8(s2), max8(s3)));
         const float m_blk = fmaxf(m_loc, __shfl_xor(m_loc, 16, WAVE_SIZE));
         const float m_new = fmaxf(m_max, m_blk);
-        const float alpha = (k0 == 0 || m_new <= -1e29f) ? 0.0f : exp2f(m_max - m_new);
+        const float alpha = (k0 == k_beg || m_new <= -1e29f) ? 0.0f : exp2f(m_max - m_new);
 
         float l_loc = 0.0f;
         auto pack_p = [&](rfp_f32x8_wy sv) -> rfp_f16x8 {
@@ -6074,7 +6090,7 @@ __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __res
         l_sum = l_sum * alpha + l_blk;
         m_max = m_new;
 
-        if (k0 > 0) {
+        if (k0 > k_beg) {
 #pragma unroll
             for (int dt = 0; dt < 16; ++dt) {
 #pragma unroll
@@ -6136,15 +6152,30 @@ __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __res
         __syncthreads();
     }
 
-    // Normalize by 1 / l_sum and store coalesced float4 directly into out[tok, head, 0..255]!
+    // Normalize by 1 / l_sum (n_splits == 1) or write partial (m, l, O) for Split-KV reduce!
     if (q_ok) {
-        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        float * o_row = out + ((size_t) tok * (size_t) n_head + (size_t) head) * 256;
+        if (n_splits == 1) {
+            const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+            float * o_row = out + ((size_t) tok * (size_t) n_head + (size_t) head) * 256;
 #pragma unroll
-        for (int dt = 0; dt < 16; ++dt) {
-            float4 * op4 = (float4 *) (o_row + dt * 16 + h * 8);
-            op4[0] = make_float4(o_acc[dt][0] * inv_l, o_acc[dt][1] * inv_l, o_acc[dt][2] * inv_l, o_acc[dt][3] * inv_l);
-            op4[1] = make_float4(o_acc[dt][4] * inv_l, o_acc[dt][5] * inv_l, o_acc[dt][6] * inv_l, o_acc[dt][7] * inv_l);
+            for (int dt = 0; dt < 16; ++dt) {
+                float4 * op4 = (float4 *) (o_row + dt * 16 + h * 8);
+                op4[0] = make_float4(o_acc[dt][0] * inv_l, o_acc[dt][1] * inv_l, o_acc[dt][2] * inv_l, o_acc[dt][3] * inv_l);
+                op4[1] = make_float4(o_acc[dt][4] * inv_l, o_acc[dt][5] * inv_l, o_acc[dt][6] * inv_l, o_acc[dt][7] * inv_l);
+            }
+        } else {
+            const int64_t slot = (tok * n_head + head) * n_splits + sp;
+            if (h == 0) {
+                split_m[slot] = (l_sum > 0.0f) ? (m_max * 0.6931471805599453f) : -1e30f;
+                split_l[slot] = l_sum;
+            }
+            float * o_row = split_o + (size_t) slot * 256;
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                float4 * op4 = (float4 *) (o_row + dt * 16 + h * 8);
+                op4[0] = make_float4(o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3]);
+                op4[1] = make_float4(o_acc[dt][4], o_acc[dt][5], o_acc[dt][6], o_acc[dt][7]);
+            }
         }
     }
 #endif
@@ -13609,16 +13640,34 @@ static void dispatch_fa2_wmma_d256(const float * q,
                            q, kctx->bf16_act_buf, n_tokens, n_head, n_head_kv);
         q_in = (const void *) kctx->bf16_act_buf;
     }
-    dim3 grid((uint32_t) ((n_tokens * gqa + 127) / 128), (uint32_t) n_head_kv);
+    const int64_t n_q_blks  = (n_tokens * gqa + 127) / 128;
+    const int64_t base_blks = n_q_blks * n_head_kv;
+    const int64_t max_slots = 64 * 64 * FA_N_SPLITS;
+    int n_splits = 1;
+    if (kctx != nullptr && kctx->fa_split_o != nullptr && pos_start >= 1024 && base_blks < 64) {
+        if (base_blks * 16 <= 128 && (n_tokens * n_head * 16 <= max_slots) && pos_start >= 2048) {
+            n_splits = 16;
+        } else if (base_blks * 8 <= 128 && (n_tokens * n_head * 8 <= max_slots)) {
+            n_splits = 8;
+        } else if (n_tokens * n_head * 4 <= max_slots) {
+            n_splits = 4;
+        }
+    }
+    dim3 grid((uint32_t) n_q_blks, (uint32_t) n_head_kv, (uint32_t) n_splits);
     dim3 blk(WAVE_SIZE, 8);
+    float * sm = (n_splits > 1) ? kctx->fa_split_m : nullptr;
+    float * sl = (n_splits > 1) ? kctx->fa_split_l : nullptr;
+    float * so = (n_splits > 1) ? kctx->fa_split_o : nullptr;
     auto launch_fa2 = [&](auto gqa_tag) {
         constexpr int G = decltype(gqa_tag)::value;
         if (pack_q) {
             hipLaunchKernelGGL((k_fa2_wmma_f16_d256<G, true, KV_IS_Q8>), grid, blk, 0, stream,
-                               q_in, k_data, k_scales, v_data, v_scales, out, pos_start, n_tokens, n_head, max_seq, scale);
+                               q_in, k_data, k_scales, v_data, v_scales, out, pos_start, n_tokens, n_head, max_seq, scale,
+                               n_splits, sm, sl, so);
         } else {
             hipLaunchKernelGGL((k_fa2_wmma_f16_d256<G, false, KV_IS_Q8>), grid, blk, 0, stream,
-                               q_in, k_data, k_scales, v_data, v_scales, out, pos_start, n_tokens, n_head, max_seq, scale);
+                               q_in, k_data, k_scales, v_data, v_scales, out, pos_start, n_tokens, n_head, max_seq, scale,
+                               n_splits, sm, sl, so);
         }
     };
     if (gqa == 16)      launch_fa2(std::integral_constant<int, 16>{});
@@ -13628,6 +13677,20 @@ static void dispatch_fa2_wmma_d256(const float * q,
     else if (gqa == 4)  launch_fa2(std::integral_constant<int, 4>{});
     else if (gqa == 2)  launch_fa2(std::integral_constant<int, 2>{});
     else                launch_fa2(std::integral_constant<int, 1>{});
+
+    if (n_splits == 16) {
+        hipLaunchKernelGGL((k_flash_attention_split_reduce_n<16>),
+                           dim3((uint32_t) n_head, (uint32_t) n_tokens), dim3(256), 0, stream,
+                           sm, sl, so, out, n_head, 256);
+    } else if (n_splits == 8) {
+        hipLaunchKernelGGL((k_flash_attention_split_reduce_n<8>),
+                           dim3((uint32_t) n_head, (uint32_t) n_tokens), dim3(256), 0, stream,
+                           sm, sl, so, out, n_head, 256);
+    } else if (n_splits == 4) {
+        hipLaunchKernelGGL((k_flash_attention_split_reduce_n<4>),
+                           dim3((uint32_t) n_head, (uint32_t) n_tokens), dim3(256), 0, stream,
+                           sm, sl, so, out, n_head, 256);
+    }
 }
 
 template <bool KV_IS_Q8>
@@ -14826,12 +14889,13 @@ static __global__ void k_dflash2_qk_norm_rope(float * __restrict__ q,
                                               float * __restrict__ k,
                                               const float * __restrict__ q_norm_w,
                                               const float * __restrict__ k_norm_w,
-                                              int64_t pos_start,
+                                              int64_t pos_start_arg,
                                               int64_t n_head, int64_t n_head_kv,
-                                              int64_t head_dim, float freq_base, float norm_eps) {
+                                              int64_t head_dim, float freq_base, float norm_eps,
+                                              const int32_t * __restrict__ d_pos = nullptr) {
     const int64_t tok = blockIdx.y;
     const int64_t h   = blockIdx.x;
-    const int64_t pos = pos_start + tok;
+    const int64_t pos = (d_pos ? (int64_t) (*d_pos) : pos_start_arg) + tok;
     const int64_t half_rope = head_dim / 2;
     __shared__ float red[8];
 
@@ -14904,12 +14968,13 @@ void launch_dflash2_qk_norm_rope(float * q, float * k,
                                  int64_t B, int64_t pos_start,
                                  int64_t n_head, int64_t n_head_kv,
                                  int64_t head_dim, float freq_base, float norm_eps,
-                                 hipStream_t stream) {
+                                 hipStream_t stream,
+                                 const int32_t * d_pos) {
     if (B <= 0) return;
     dim3 grid((uint32_t) std::max(n_head, n_head_kv), (uint32_t) B);
     hipLaunchKernelGGL(k_dflash2_qk_norm_rope, grid, dim3(128), 0, stream,
                        q, k, q_norm_w, k_norm_w, pos_start,
-                       n_head, n_head_kv, head_dim, freq_base, norm_eps);
+                       n_head, n_head_kv, head_dim, freq_base, norm_eps, d_pos);
 }
 
 static __global__ void k_dflash2_attn(const float * __restrict__ q_blk,
@@ -14920,7 +14985,8 @@ static __global__ void k_dflash2_attn(const float * __restrict__ q_blk,
                                       float * __restrict__ out,
                                       int64_t B, int64_t ctx_len, int64_t sliding_window,
                                       int64_t n_head, int64_t n_head_kv, int64_t head_dim,
-                                      int64_t max_seq, float scale) {
+                                      int64_t max_seq, float scale,
+                                      const int32_t * __restrict__ d_ctx_meta = nullptr) {
     const int64_t h    = blockIdx.x;
     const int64_t b    = blockIdx.y;
     const int     tid  = threadIdx.x; // 0..127
@@ -14952,10 +15018,11 @@ static __global__ void k_dflash2_attn(const float * __restrict__ q_blk,
         return s_red[0];
     };
 
-    const int64_t ctx_eff   = ctx_len;
+    const int64_t ctx_eff   = d_ctx_meta ? (int64_t) d_ctx_meta[0] : ctx_len;
+    const int64_t min_ctx   = d_ctx_meta ? (int64_t) d_ctx_meta[1] : 0;
     const int64_t q_pos     = ctx_eff + b;
     const int64_t win_lim   = (sliding_window > 0) ? min(sliding_window, max_seq) : max_seq;
-    const int64_t win_start = max((int64_t) 0, (sliding_window > 0) ? (q_pos - win_lim + 1) : (ctx_eff - max_seq));
+    const int64_t win_start = max(min_ctx, max((int64_t) 0, (sliding_window > 0) ? (q_pos - win_lim + 1) : (ctx_eff - max_seq)));
     const size_t  kv_head_off = (size_t) h_kv * (size_t) max_seq * (size_t) head_dim;
 
     // 1. Attend over sliding-window target context KV cache (FP16 circular ring indexed by kp % max_seq)
@@ -15024,7 +15091,8 @@ static __global__ void k_dflash2_attn_splitkv_d128(const float * __restrict__ q_
                                                    float * __restrict__ split_o,
                                                    int64_t B, int64_t ctx_len, int64_t sliding_window,
                                                    int64_t n_head, int64_t n_head_kv,
-                                                   int64_t max_seq, float scale, int n_splits) {
+                                                   int64_t max_seq, float scale, int n_splits,
+                                                   const int32_t * __restrict__ d_ctx_meta = nullptr) {
     constexpr int PT      = 16;
     constexpr int N_WARPS = (GQA < 4) ? 4 : GQA;
     constexpr int HALF_W  = N_WARPS / 2;
@@ -15040,9 +15108,10 @@ static __global__ void k_dflash2_attn_splitkv_d128(const float * __restrict__ q_
     const int64_t h        = h_kv * GQA + min(warp, GQA - 1);
 
     const float scale_log2e = scale * 1.4426950408889634f;
-    const int64_t ctx_eff   = ctx_len;
+    const int64_t ctx_eff   = d_ctx_meta ? (int64_t) d_ctx_meta[0] : ctx_len;
+    const int64_t min_ctx   = d_ctx_meta ? (int64_t) d_ctx_meta[1] : 0;
     const int64_t win_lim   = (sliding_window > 0) ? min(sliding_window, max_seq) : max_seq;
-    const int64_t ws_min    = max((int64_t) 0, (sliding_window > 0) ? (ctx_eff + b_base - win_lim + 1) : (ctx_eff - max_seq));
+    const int64_t ws_min    = max(min_ctx, max((int64_t) 0, (sliding_window > 0) ? (ctx_eff + b_base - win_lim + 1) : (ctx_eff - max_seq)));
     const int64_t span      = max((int64_t) 0, ctx_eff - ws_min);
     const int64_t p_beg     = ws_min + (span * sp) / n_splits;
     const int64_t p_end     = ws_min + (span * (sp + 1)) / n_splits;
@@ -15060,7 +15129,7 @@ static __global__ void k_dflash2_attn_splitkv_d128(const float * __restrict__ q_
             ov[tb] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             mv[tb] = -1e30f;
             lv[tb] = 0.0f;
-            ws[tb] = max((int64_t) 0, (sliding_window > 0) ? (ctx_eff + (b_base + tb) - win_lim + 1) : (ctx_eff - max_seq));
+            ws[tb] = max(min_ctx, max((int64_t) 0, (sliding_window > 0) ? (ctx_eff + (b_base + tb) - win_lim + 1) : (ctx_eff - max_seq)));
         }
     }
 
@@ -15199,7 +15268,8 @@ void launch_dflash2_attn(const float * q_blk,
                          float * out, int64_t B, int64_t ctx_len, int64_t sliding_window,
                          int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                          int64_t max_seq, float scale, hipStream_t stream,
-                         KernelContext * kctx) {
+                         KernelContext * kctx,
+                         const int32_t * d_ctx_meta) {
     if (B <= 0 || n_head <= 0 || n_head_kv <= 0) return;
     const int64_t gqa = n_head / n_head_kv;
     if (kctx != nullptr && kctx->fa_split_o != nullptr && head_dim == 128 && B <= 16 && n_head <= 64 &&
@@ -15207,8 +15277,13 @@ void launch_dflash2_attn(const float * q_blk,
         const int64_t max_slots = 64 * 64 * FA_N_SPLITS;
         const int64_t win_eff   = (sliding_window > 0) ? std::min(ctx_len, std::min(sliding_window, max_seq))
                                                        : std::min(ctx_len, max_seq);
-        const bool use_16 = (win_eff >= 256 && (B * n_head * 16 <= max_slots));
-        const bool use_8  = (!use_16 && win_eff >= 64 && (B * n_head * 8 <= max_slots));
+        // When d_ctx_meta is provided (HIP Graph capture), pick static NS invariant to ctx_len!
+        const bool use_16 = (d_ctx_meta != nullptr)
+                                ? (B * n_head * 16 <= max_slots)
+                                : (win_eff >= 256 && (B * n_head * 16 <= max_slots));
+        const bool use_8  = (d_ctx_meta != nullptr)
+                                ? (!use_16 && (B * n_head * 8 <= max_slots))
+                                : (!use_16 && win_eff >= 64 && (B * n_head * 8 <= max_slots));
         auto run_gqa = [&](auto gqa_tag) {
             constexpr int G = decltype(gqa_tag)::value;
             constexpr int N_WARPS = (G < 4) ? 4 : G;
@@ -15221,7 +15296,7 @@ void launch_dflash2_attn(const float * q_blk,
                     hipLaunchKernelGGL((k_dflash2_attn_splitkv_d128<G, TB>), grid, blk, 0, stream,
                                        q_blk, k_ctx, v_ctx, k_blk, v_blk,
                                        kctx->fa_split_m, kctx->fa_split_l, kctx->fa_split_o,
-                                       B, ctx_len, sliding_window, n_head, n_head_kv, max_seq, scale, NS);
+                                       B, ctx_len, sliding_window, n_head, n_head_kv, max_seq, scale, NS, d_ctx_meta);
                     hipLaunchKernelGGL((k_flash_attention_split_reduce_n<NS>),
                                        dim3((uint32_t) n_head, (uint32_t) B), dim3(128), 0, stream,
                                        kctx->fa_split_m, kctx->fa_split_l, kctx->fa_split_o, out, n_head, 128);
@@ -15242,7 +15317,7 @@ void launch_dflash2_attn(const float * q_blk,
     dim3 grid((uint32_t) n_head, (uint32_t) B);
     hipLaunchKernelGGL(k_dflash2_attn, grid, dim3(128), 0, stream,
                        q_blk, k_ctx, v_ctx, k_blk, v_blk, out,
-                       B, ctx_len, sliding_window, n_head, n_head_kv, head_dim, max_seq, scale);
+                       B, ctx_len, sliding_window, n_head, n_head_kv, head_dim, max_seq, scale, d_ctx_meta);
 }
 
 static constexpr int TOPK_MAX_K = 32;

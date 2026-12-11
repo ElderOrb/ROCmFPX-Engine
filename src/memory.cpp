@@ -21,18 +21,32 @@ SsdRowCache::~SsdRowCache() {
 }
 
 void SsdRowCache::stop_pool() {
-    if (workers_.empty()) return;
-    {
-        std::lock_guard<std::mutex> lk(pool_mtx_);
-        stop_flag_ = true;
-        ++cur_gen_;
+    if (!workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(pool_mtx_);
+            stop_flag_ = true;
+            ++cur_gen_;
+        }
+        pool_cv_.notify_all();
+        for (auto & th : workers_) {
+            if (th.joinable()) th.join();
+        }
+        workers_.clear();
+        stop_flag_ = false;
     }
-    pool_cv_.notify_all();
-    for (auto & th : workers_) {
-        if (th.joinable()) th.join();
+    if (!pf_workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(pf_mtx_);
+            pf_stop_ = true;
+            pf_offsets_.clear();
+        }
+        pf_cv_.notify_all();
+        for (auto & th : pf_workers_) {
+            if (th.joinable()) th.join();
+        }
+        pf_workers_.clear();
+        pf_stop_ = false;
     }
-    workers_.clear();
-    stop_flag_ = false;
 }
 
 void SsdRowCache::start_pool(int n_threads) {
@@ -40,7 +54,7 @@ void SsdRowCache::start_pool(int n_threads) {
     if (n_threads <= 0) return;
     workers_.reserve((size_t) n_threads);
     for (int tw = 0; tw < n_threads; ++tw) {
-        workers_.emplace_back([this, tw, n_threads]() {
+        workers_.emplace_back([this]() {
             uint64_t seen_gen = 0;
             for (;;) {
                 const MissReq * reqs = nullptr;
@@ -53,9 +67,9 @@ void SsdRowCache::start_pool(int n_threads) {
                     reqs = cur_misses_;
                     cnt  = cur_count_;
                 }
-                const size_t a = cnt * (size_t) tw / (size_t) n_threads;
-                const size_t b = cnt * (size_t) (tw + 1) / (size_t) n_threads;
-                for (size_t j = a; j < b; ++j) {
+                for (;;) {
+                    const size_t j = cur_next_.fetch_add(1, std::memory_order_relaxed);
+                    if (j >= cnt) break;
                     const off_t off = (off_t) (base_offset_ + reqs[j].row_idx * row_bytes_);
                     size_t done = 0;
                     while (done < row_bytes_) {
@@ -69,6 +83,29 @@ void SsdRowCache::start_pool(int n_threads) {
                     if (--active_cnt_ == 0) {
                         pool_done_cv_.notify_one();
                     }
+                }
+            }
+        });
+    }
+
+    // 4 background async prefetcher threads warm OS page cache via concurrent pread() during GPU work!
+    const int n_pf = std::min(4, std::max(1, n_threads / 4));
+    pf_workers_.reserve((size_t) n_pf);
+    for (int pw = 0; pw < n_pf; ++pw) {
+        pf_workers_.emplace_back([this]() {
+            std::vector<uint8_t> scratch(row_bytes_);
+            for (;;) {
+                uint64_t off_u = 0;
+                {
+                    std::unique_lock<std::mutex> lk(pf_mtx_);
+                    pf_cv_.wait(lk, [&]() { return pf_stop_ || !pf_offsets_.empty(); });
+                    if (pf_stop_) return;
+                    off_u = pf_offsets_.back();
+                    pf_offsets_.pop_back();
+                }
+                if (fd_ >= 0 && !scratch.empty()) {
+                    const ssize_t r = ::pread(fd_, scratch.data(), scratch.size(), (off_t) off_u);
+                    (void) r;
                 }
             }
         });
@@ -97,7 +134,9 @@ bool SsdRowCache::init(int fd, uint64_t base_offset, size_t row_bytes, size_t ma
         return false;
     }
     index_.reserve(max_rows_ * 2);
-    start_pool(8);
+    const int hw = (int) std::thread::hardware_concurrency();
+    const int n_io = std::min(16, std::max(4, hw > 0 ? hw : 8));
+    start_pool(n_io);
     return true;
 }
 
@@ -139,6 +178,18 @@ const void * SsdRowCache::get_row(uint64_t row_idx, bool & hit) {
 
 void SsdRowCache::prefetch_rows(const uint64_t * row_ids, size_t n) {
     if (fd_ < 0 || row_bytes_ == 0 || n == 0) return;
+    if (!pf_workers_.empty()) {
+        std::lock_guard<std::mutex> lk(pf_mtx_);
+        if (pf_offsets_.size() > 256) pf_offsets_.clear();
+        bool added = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (index_.find(row_ids[i]) != index_.end()) continue;
+            pf_offsets_.push_back(base_offset_ + row_ids[i] * row_bytes_);
+            added = true;
+        }
+        if (added) pf_cv_.notify_all();
+        return;
+    }
     for (size_t i = 0; i < n; ++i) {
         if (index_.find(row_ids[i]) != index_.end()) continue;
         const off_t off = (off_t) (base_offset_ + row_ids[i] * row_bytes_);
@@ -147,6 +198,10 @@ void SsdRowCache::prefetch_rows(const uint64_t * row_ids, size_t n) {
 }
 
 void SsdRowCache::clear(bool drop_os_pagecache) {
+    {
+        std::lock_guard<std::mutex> lk(pf_mtx_);
+        pf_offsets_.clear();
+    }
     lru_.clear();
     index_.clear();
     used_slots_ = 0;
@@ -168,9 +223,7 @@ void SsdRowCache::get_rows_batch(const uint64_t * row_ids, size_t n, const void 
         auto it = index_.find(rid);
         if (it != index_.end()) {
             ++hits_;
-            if (used_slots_ >= max_rows_) {
-                lru_.splice(lru_.begin(), lru_, it->second);
-            }
+            lru_.splice(lru_.begin(), lru_, it->second);
             out_ptrs[i] = pool_ + it->second->pool_slot * row_bytes_;
             continue;
         }
@@ -195,24 +248,31 @@ void SsdRowCache::get_rows_batch(const uint64_t * row_ids, size_t n, const void 
 
     if (misses.empty()) return;
 
-    // Phase 2: For decode/spec-verify (<= 512 misses), submit NVMe reads asynchronously via WILLNEED!
-    if (misses.size() <= 512) {
-        for (const auto & m : misses) {
-            const off_t off = (off_t) (base_offset_ + m.row_idx * row_bytes_);
-            (void) ::posix_fadvise(fd_, off, (off_t) row_bytes_, POSIX_FADV_WILLNEED);
-        }
-    }
-
-    // Phase 3: Persistent zero-spawn 8-worker NVMe parallel pread!
-    if (misses.size() >= 8 && !workers_.empty()) {
+    // Phase 2: Persistent zero-spawn 16-worker work-stealing NVMe parallel pread (+ caller participates!).
+    // Eliminates serial pread stalls on 2..7 cold decode misses AND avoids tail imbalance when mixing
+    // OS page-cache hits (~0.5us) with cold NVMe misses (~150us)!
+    if (misses.size() >= 2 && !workers_.empty()) {
         {
             std::lock_guard<std::mutex> lk(pool_mtx_);
             cur_misses_ = misses.data();
             cur_count_  = misses.size();
+            cur_next_.store(0, std::memory_order_relaxed);
             active_cnt_ = (int) workers_.size();
             ++cur_gen_;
         }
         pool_cv_.notify_all();
+        // Caller immediately steals work so even 2-miss batches pay zero wakeup latency on the first read!
+        for (;;) {
+            const size_t j = cur_next_.fetch_add(1, std::memory_order_relaxed);
+            if (j >= misses.size()) break;
+            const off_t off = (off_t) (base_offset_ + misses[j].row_idx * row_bytes_);
+            size_t done = 0;
+            while (done < row_bytes_) {
+                ssize_t r = ::pread(fd_, misses[j].dst + done, row_bytes_ - done, off + (off_t) done);
+                if (r <= 0) break;
+                done += (size_t) r;
+            }
+        }
         {
             std::unique_lock<std::mutex> lk(pool_mtx_);
             pool_done_cv_.wait(lk, [&]() { return active_cnt_ == 0; });

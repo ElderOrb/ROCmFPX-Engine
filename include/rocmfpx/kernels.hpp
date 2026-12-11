@@ -337,14 +337,16 @@ void launch_dflash2_qk_norm_rope(float * q, float * k,
                                  int64_t B, int64_t pos_start,
                                  int64_t n_head, int64_t n_head_kv,
                                  int64_t head_dim, float freq_base, float norm_eps,
-                                 hipStream_t stream);
+                                 hipStream_t stream,
+                                 const int32_t * d_pos = nullptr);
 void launch_dflash2_attn(const float * q_blk,
                          const uint16_t * k_ctx, const uint16_t * v_ctx,
                          const float * k_blk, const float * v_blk,
                          float * out, int64_t B, int64_t ctx_len, int64_t sliding_window,
                          int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                          int64_t max_seq, float scale, hipStream_t stream,
-                         KernelContext * kctx = nullptr);
+                         KernelContext * kctx = nullptr,
+                         const int32_t * d_ctx_meta = nullptr);
 void launch_apply_penalties_f32(float * logits, int64_t n_rows, int64_t vocab_local, int64_t vocab_offset,
                                 const int32_t * pen_ids, const int32_t * pen_cnts, int n_pen,
                                 float rep_pen, float pres_pen, float freq_pen, hipStream_t stream);
