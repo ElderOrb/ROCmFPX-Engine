@@ -67,6 +67,10 @@ InferenceEngine::~InferenceEngine() {
                 (void) hipGraphExecDestroy(rs.dflash2.graph_exec[i]);
                 rs.dflash2.graph_exec[i] = nullptr;
             }
+            if (rs.dflash2.inject_graph_exec[i]) {
+                (void) hipGraphExecDestroy(rs.dflash2.inject_graph_exec[i]);
+                rs.dflash2.inject_graph_exec[i] = nullptr;
+            }
         }
         rs.kctx.destroy();
     }
@@ -1136,7 +1140,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             };
 
             bool ok = (df.n_layers > 0 && df.d_model == (int) cfg.n_embd && !df.cfg.target_layer_ids.empty());
-            ok = ok && load_df_mat("fc.weight", df.fc);
+            ok = ok && load_df_mat("fc.weight", df.fc, true);
             ok = ok && load_df_f32("hidden_norm.weight", df.d_hidden_norm);
             ok = ok && (load_df_f32("norm.weight", df.d_final_norm) || load_df_f32("output_norm.weight", df.d_final_norm));
             ok = ok && load_df_mat("candidate_selector.hidden_projection.weight", df.sel_hidden_proj);
@@ -1218,6 +1222,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 df.d_topk_ids  = (int32_t *) mem_.alloc_vram(rs.device_id, 16 * 32 * sizeof(int32_t));
                 df.d_topk_vals = (float *)   mem_.alloc_vram(rs.device_id, 16 * 32 * sizeof(float));
                 df.d_dyn_meta  = (int32_t *) mem_.alloc_vram(rs.device_id, 4 * sizeof(int32_t));
+                df.h_dyn_meta  = (int32_t *) mem_.alloc_pinned(20 * sizeof(int32_t));
 
                 df.layer_to_slot.assign(cfg.n_layer, -1);
                 for (size_t si = 0; si < df.cfg.target_layer_ids.size(); ++si) {
@@ -2795,9 +2800,9 @@ bool InferenceEngine::dflash2_inject_context(int pos_start, int n_new, int skip_
     const int64_t feat_dim = n_slots * (int64_t) df.d_model;
     const int     chunk    = 256;
 
-    for (int off = start_off; off < max_write; off += chunk) {
-        const int nc = std::min(chunk, max_write - off);
+    auto run_inject_slice = [&](int off, int nc, bool use_dev_pos) {
         const float * f_ptr = df.d_feats + (size_t) off * (size_t) feat_dim;
+        const int32_t * d_pos_arg = use_dev_pos ? (df.d_dyn_meta + 3) : nullptr;
         launch_linear(rs.kctx, df.fc, f_ptr, df.d_ctx_h, nc, nullptr, st);
         launch_rmsnorm(df.d_ctx_h, df.d_hidden_norm, df.d_ctx_h, nc, df.d_model, df.rms_eps, false, st);
         for (int l = 0; l < df.n_layers; ++l) {
@@ -2811,8 +2816,59 @@ bool InferenceEngine::dflash2_inject_context(int pos_start, int n_new, int skip_
                                      nc, pos_start + off,
                                      0, df.n_head_kv, df.head_dim, df.head_dim,
                                      df.rope_freq_base, df.kv_cap, st,
-                                     nullptr, nullptr, L.d_k_norm, df.rms_eps, /*kv_ring=*/true);
+                                     d_pos_arg, nullptr, L.d_k_norm, df.rms_eps, /*kv_ring=*/true);
         }
+    };
+
+    // Fast path for speculative decode verify rounds (start_off == 0, 1..16 tokens):
+    // Capture into a per-count HIP Graph and pipeline asynchronously on compute_stream(0) with ZERO host sync!
+    if (start_off == 0 && max_write <= 16 && df.d_dyn_meta && df.h_dyn_meta) {
+        const int rslot = 3 + (df.inject_ring_idx++ & 15);
+        df.h_dyn_meta[rslot] = (int32_t) pos_start;
+        (void) hipMemcpyAsync(df.d_dyn_meta + 3, &df.h_dyn_meta[rslot], sizeof(int32_t), hipMemcpyHostToDevice, st);
+        const bool no_graphs_env = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+        const bool use_inj_graph = (!no_graphs_env && opts_.use_hip_graphs && !opts_.verbose &&
+                                    df.fc.type != TensorType::BF16 && max_write <= 8);
+        if (use_inj_graph && df.inject_graph_exec[max_write]) {
+            (void) hipGraphLaunch(df.inject_graph_exec[max_write], st);
+        } else {
+            bool capturing = false;
+            if (use_inj_graph && !df.inject_graph_tried[max_write] && (++df.inject_graph_hits[max_write] >= 2)) {
+                df.inject_graph_tried[max_write] = true;
+                size_t free_b = 0, tot_b = 0;
+                const bool vram_ok = (hipMemGetInfo(&free_b, &tot_b) != hipSuccess || free_b >= 256ull * 1024 * 1024);
+                if (vram_ok) {
+                    (void) hipStreamSynchronize(st);
+                    if (hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                        capturing = true;
+                    }
+                }
+            }
+            if (capturing) {
+                run_inject_slice(0, max_write, true);
+                hipGraph_t g = nullptr;
+                if (hipStreamEndCapture(st, &g) == hipSuccess && g) {
+                    if (hipGraphInstantiate(&df.inject_graph_exec[max_write], g, nullptr, nullptr, 0) == hipSuccess &&
+                        df.inject_graph_exec[max_write]) {
+                        (void) hipGraphLaunch(df.inject_graph_exec[max_write], st);
+                    }
+                    (void) hipGraphDestroy(g);
+                }
+                if (!df.inject_graph_exec[max_write]) {
+                    run_inject_slice(0, max_write, true);
+                }
+            } else {
+                run_inject_slice(0, max_write, true);
+            }
+        }
+        df.ctx_len = pos_start + max_write;
+        df.ring_valid_from = std::max(df.ring_valid_from, df.ctx_len - df.kv_cap);
+        return true;
+    }
+
+    for (int off = start_off; off < max_write; off += chunk) {
+        const int nc = std::min(chunk, max_write - off);
+        run_inject_slice(off, nc, false);
     }
     (void) hipStreamSynchronize(st);
     df.ctx_len = pos_start + max_write;
@@ -3180,9 +3236,16 @@ bool InferenceEngine::draft_block_parallel(const std::vector<int32_t> & history,
         for (int b = 1; b < B; ++b) h_blk_ids[b] = mask_id;
         (void) hipMemcpyAsync(df.d_blk_ids, h_blk_ids, (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, st);
 
-        int32_t h_meta[4] = { (int32_t) cur_pos_, (int32_t) df.ctx_len, (int32_t) df.ring_valid_from, 0 };
         if (df.d_dyn_meta) {
-            (void) hipMemcpyAsync(df.d_dyn_meta, h_meta, 4 * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            if (df.h_dyn_meta) {
+                df.h_dyn_meta[0] = (int32_t) cur_pos_;
+                df.h_dyn_meta[1] = (int32_t) df.ctx_len;
+                df.h_dyn_meta[2] = (int32_t) df.ring_valid_from;
+                (void) hipMemcpyAsync(df.d_dyn_meta, df.h_dyn_meta, 3 * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            } else {
+                int32_t h_meta[3] = { (int32_t) cur_pos_, (int32_t) df.ctx_len, (int32_t) df.ring_valid_from };
+                (void) hipMemcpyAsync(df.d_dyn_meta, h_meta, 3 * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            }
         }
 
         auto signs_for = [&](int64_t width) -> const int8_t * {

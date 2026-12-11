@@ -104,7 +104,7 @@ cmake --build build -j"$(nproc)"
 Every build produces three binaries in `build/`:
 - `build/rocmfpx-engine` — main CLI, benchmark, perplexity evaluator, OpenAI `/v1` API server, and alpha Web Dashboard
 - `build/rocmfpx-quantize` — standalone multithreaded `.safetensors` / `.gguf` quantizer & pre-swizzler
-- `build/test-rocmfpx-engine` — 13-test GPU self-test suite
+- `build/test-rocmfpx-engine` — 14-test GPU self-test suite
 
 ### Step 3: Verify Your Build
 
@@ -192,7 +192,7 @@ When `--no-webui` is active, `GET /`, `GET /index.html`, and all `/api/*` dashbo
 
 ## Key Features
 
-- **Native ROCmFPX & ROCmTrellis Kernels**: Load-time or on-disk AMD Tile-16 weight preswizzling (`AMD_TILE16_SWIZ`), Wave32 `sudot4`/`sdot4` register-direct decode GEMVs, fused Hadamard-256 FWHT input rotation, and RDNA4 INT8/FP16 WMMA prefill kernels (`src/kernels.hip`).
+- **Native ROCmFPX & ROCmTrellis Kernels**: Load-time or on-disk AMD Tile-16 weight preswizzling (`AMD_TILE16_SWIZ`), pure branchless SWAR register-ALU `Q6_0_ROCMFPX` decoding (zero constant-memory LUT stalls across all AMD architectures), Wave32 `sudot4`/`sdot4` register-direct decode GEMVs, fused Hadamard-256 FWHT input rotation, high-occupancy 4-warp zero-inner-sync RDNA4 INT8-WMMA `T=2..16` GEMMs + fused HC-256/320 Mix (`Q4_0_ROCMI4` / `Q6_0_ROCMFPX` / `Q8_0`, with portable Wave32 fallbacks for RDNA2/3/3.5), hybrid asymmetric MoE + Shared Expert fusion (`Q2_0_ROCME8` + `Q4_0_ROCMI4` with unequal `d_ff_exp != d_ff_sh`), and RDNA4 FP16-WMMA prefill kernels (`src/kernels.hip`).
 - **Dual Container Support (`.safetensors` + `.gguf`)**:
   - **Native Pre-Swizzled ROCmFPX `.safetensors` (`rocmfpx_v1`)**: stores `AMD_TILE16_SWIZ` weights, Prism Hadamard-256 signs, scales, `ModelConfig`, and tokenizer in a single self-contained `.safetensors` file for **~1.8×–2.6× faster loading** with **100% bit-exact greedy parity** and **zero throughput loss**.
   - **Standard Hugging Face `.safetensors`** (single file or sharded directory with `config.json` + `tokenizer.json`) AND **full `.gguf` v3 support**.
@@ -203,7 +203,7 @@ When `--no-webui` is active, `GET /`, `GET /index.html`, and all `/api/*` dashbo
   - Native RDNA4 FP16-WMMA FlashAttention-2 prefill (`head_dim=256`, `GQA=1/2/4/6/8/12/16`, both FP16 and `Q8_0` KV) with **Split-KV FlashDecoding on incremental prefill turns**, portable `rocBLAS` BF16 online-softmax FA2, grouped Split-KV decode/verify kernels (`GQA=4/6/8/12/16 D=256` and `GQA=16 D=128`), Wave32-direct Split-KV DFlash2 sliding attention, and sharded GPU-side penalty + Top-K speculative verification.
   - Chunked WY Gated DeltaNet (GDN) recurrent attention for hybrid models.
 - **3-Tier Hybrid Memory Residency**: Resident VRAM + async-DMA Pinned Host RAM offload (`--ram-offload-mb`) + 16-worker work-stealing NVMe SSD pinned LRU row cache (`--ssd-cache-mb`) with async background page-cache prefetching for giant Per-Layer Embedding (PLE) tables.
-- **7 Speculative Decoding Modes + HIP-Graphed DFlash2 Block-Diffusion Drafter**: `mtp`, `mtp-greedy`, `dflash`, `dflash2` (native 5-layer block-diffusion drafter with on-load `Q4_0_ROCMI4` compression, **HIP Graph capture** across dynamic `(pos, ctx_len, ring_valid_from)` metadata, overlapped CPU PLE prefetch, grouped dynamic causal convolutions, non-causal sliding-window attention, GPU exact Top-K, and low-rank bilinear `CandidateSelector`), `dspark` (tree), `ngram`, and `hybrid` (cascading **`K=12–15`** bucket-snapped code-edit N-gram bursts into DFlash2/MTP), including lossless Leviathan rejection sampling for `T > 0` and zero-replay GDN/PLE state snapshots.
+- **7 Speculative Decoding Modes + HIP-Graphed DFlash2 Block-Diffusion Drafter**: `mtp`, `mtp-greedy`, `dflash`, `dflash2` (native 5-layer block-diffusion drafter with full `Q4_0_ROCMI4` compression including `fc.weight`, **zero-sync HIP Graph capture** for both drafting and `dflash2_inject_context` across dynamic `(pos, ctx_len, ring_valid_from)` metadata, overlapped CPU PLE prefetch, grouped dynamic causal convolutions, non-causal sliding-window attention, GPU exact Top-K, and low-rank bilinear `CandidateSelector`), `dspark` (tree), `ngram`, and `hybrid` (cascading **`K=12–15`** bucket-snapped code-edit N-gram bursts into DFlash2/MTP), including lossless Leviathan rejection sampling for `T > 0` and zero-replay GDN/PLE state snapshots.
 - **Built-In OpenAI-Compatible HTTP/SSE Server & Universal Jinja2 Chat Templates**: `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming), standalone zero-dependency MIT **Jinja2 chat-template engine** (`include/rocmfpx/jinja.hpp` + `src/jinja.cpp`) that renders each model's own embedded `tokenizer.chat_template` / `chat_template.jinja` / `tokenizer_config.json` (or `--chat-template <file>` override, with automatic ChatML / Llama 3 / Mistral / Gemma / DeepSeek fallbacks), auto-detected thinking tags (`<think>`, `<thought>`, `<|thought|>`) with missing-`</think>` tool-call recovery, universal tool-call parser (Qwen XML, Hermes/OpenAI JSON, MiniCPM XML, GLM `<arg_key>`, Llama `<|python_tag|>`, Mistral `[TOOL_CALLS]`, DeepSeek `<｜tool▁call▁begin｜>`), incremental SSE tool-argument streaming, and **18-slot Host-RAM prefix checkpointing** (KV-backed `sys+tools` slot 0 surviving unrelated side queries + end-of-prompt slot 1 + periodic 4K-token recurrent checkpoint ring for instant compaction and rewind hits at 0 VRAM cost).
 
 ---
@@ -560,11 +560,11 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | **Prefill `PP2048` (`--batch 2048`, `Q8_0` KV)** | **`3,021.0 tok/s`** (`677.9 ms` TTFT) | `2,017.2 tok/s` | **`1.50×`** | `29.40 / 19.59 GiB` |
 | **Prefill `PP8192` (`--batch 2048`, `Q8_0` KV)** | **`1,515.6 tok/s`** (`5.41 s` TTFT) | — | — | `29.40 / 19.59 GiB` |
 | **Prefill `PP17428` (`ctx=65536`, `--batch 1024`, `Q8_0` KV, `GQA=12` WMMA FA2 + DFlash2 skip)** | **`3,118–3,129 tok/s`** (`5.59 s` TTFT, *3.65× vs pre-GQA12*) | — | — | `29.46 / 19.72 GiB` |
-| **Plain Autoregressive (`--spec none`, TG128)** | **`54.76` / `55.12 tok/s`** | `43.63 tok/s` (`44.53` Q8 KV) | **`1.25×`** | `29.40 / 19.59 GiB` |
-| **Real DFlash2 (`B=8`) + N-gram (`--spec hybrid`, short prompt, `T=0.7` / `T=0`)** | **`84.0–113.4 tok/s`** *(live `/v1/chat/completions`, `Q4_0_ROCMI4` DFlash2)* | `68.43 tok/s` (`mtp-Q8`, `mean_len=3.02`) | **`1.23×–1.66×`** | `29.46 / 19.72 GiB` |
-| **Real DFlash2 (`B=8`, HIP-Graphed) + N-gram at `22.6K` context (`ctx=81920`, `T=0.7, top_k=20`)** | **`86.8–93.9 tok/s`** *(exact needle retrieval; `+80 tok` incremental Split-KV FA2 turn at `25.8K` = `96.5 ms`)* | — | — | `29.56 / 19.82 GiB` |
-| **Hybrid Code-Edit Burst (`--spec hybrid`, `K=12` at `T=0.7` / `K=15` at `T=0`, `ctx=81920`)** | **`252.4 tok/s`** (`T=0.7`) / **`287.4 tok/s`** (`T=0`) | — | — | `29.56 / 19.82 GiB` |
-| **Host-RAM Prefix Checkpoints (`ctx=81920`, 0 VRAM)**: `19.8K` rewind (`cached=16384`) / `slot 0` post-compaction restore (`cached=3196`) | **`1.41 s`** (*5.1× faster TTFT*) / **`58.8 ms`** (*18.8× faster TTFT*) | — | — | `29.56 / 19.82 GiB` |
+| **Plain Autoregressive (`--spec none`, TG128)** | **`69.49 tok/s`** *(+26.9% w/ SWAR FP6 + hybrid `fuse_shexp`)* | `43.63 tok/s` (`44.53` Q8 KV) | **`1.56×–1.59×`** | `28.64 / 19.05 GiB` |
+| **Pure Neural DFlash2 (`--spec dflash2`, `B=8`, cold cache, 0 N-gram hits)** | **`105.04 tok/s`** *(CLI; `99.4–145.3 tok/s` live `/v1/chat/completions`, `Q4_0_ROCMI4` DFlash2 + K4 WMMA)* | `68.43 tok/s` (`mtp-Q8`, `mean_len=3.02`) | **`1.53×–2.12×`** | `29.51 / 19.82 GiB` |
+| **Real DFlash2 (`B=8`, HIP-Graphed) + N-gram at `22K` context (`ctx=81920`)** | **`75.2–97.1 tok/s`** *(21.8K cold prefill `2,938 tok/s`, exact needle retrieval; `+80 tok` Split-KV FA2 turn at `25.8K` = `96.5 ms`)* | — | — | `29.51 / 19.82 GiB` |
+| **Hybrid Code-Edit Burst (`--spec hybrid`, `K=12` at `T=0.7` / `K=15` at `T=0`, `ctx=81920`)** | **`252.4 tok/s`** (`T=0.7`) / **`261.4–412.5 tok/s`** (`T=0`) | — | — | `29.51 / 19.82 GiB` |
+| **Host-RAM Prefix Checkpoints (`ctx=81920`, 0 VRAM)**: `19K` rewind (`cached=16384`) / `slot 0` post-compaction restore (`cached=3196`) | **`1.02–1.41 s`** (*5–7× faster TTFT*) / **`58.8 ms`** (*18.8× faster TTFT*) | — | — | `29.51 / 19.82 GiB` |
 
 - **Reasoning Reliability**: Eliminates the pure 2-bit mid-`<think>` loops completely (`WikiText-2 PPL = 2.5958` vs `11.1498`), cleanly closing `</think>` and emitting complete code/prose responses to EOS at `~74+ tok/s` (`18.5 s` Dual-TP load time from pre-swizzled `.safetensors`, `10.6 MiB` Host RAM).
 
@@ -586,7 +586,7 @@ Native pre-swizzled `rocmfpx_v1` `.safetensors` (`Qwen3.8-Flash-Next-Q2_0_ROCME8
 - **Pre-Swizzled `.safetensors` (`rocmfpx_v1`) vs `.gguf` Load Time (82.70 GiB, 2× TP)**: **`18.01 s`** vs **`47.22 s`** (**`2.62×` faster startup**, **29.2 s saved** per launch; warm OS cache **`~10 s`**).
 - **Quality (`WikiText-2` PPL, 32 chunks / 8,192 scored tokens, multi-GPU TP exact FP64 cross-entropy)**: **`11.1498 ± 0.3506`** (`28.9 s` total; pure 2.25-bit `Q2_0_ROCME8` — exact BF16 KLD requires streaming the 330 GiB BF16 reference from NVMe and is pending).
 - **Live OpenAI Server (`ctx=32768`, `F16` KV, Hybrid DFlash2 `B=8`)**: Verified **`119.00 tok/s`** warm steady-state decode over `/v1/chat/completions` (`68.3 ms` prefill) alongside the live Web Dashboard (`/`).
-- **Self-Test & Kernel Parity**: All 13 GPU/CPU self-tests pass (`test-rocmfpx-engine`, including `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA, `[TEST 8]` DFlash2 kernels, `[TEST 9]` asymmetric TP MoE split + bit-exact `AMD_TILE16_SWIZ` dim-0 & dim-1 slicing, `[TEST 10]` Dual-USB4 4-stream nonce pairing + F32/BF16 AllReduce + 10× HIP Graph replay + fused HC-Norm-Q8 + 4 MiB host-direct CRC sync, `[TEST 11]` universal MIT Jinja2 chat-template engine across Llama3 / Mistral / Gemma / DeepSeek / ChatML + real embedded GGUF templates, `[TEST 12]` `GQA=12` WMMA FA2 + Split-KV F16/Q8_0, Wave32-direct DFlash2 Split-KV, and sharded GPU Penalty + Top-K parity, and `[TEST 13]` Split-KV incremental FA2, dynamic-meta DFlash2 HIP Graph multi-context replay, work-stealing parallel NVMe LRU cache + async prefetch, and Hybrid N-gram `K=12/15` bucket snapping).
+- **Self-Test & Kernel Parity**: All 14 GPU/CPU self-tests pass (`test-rocmfpx-engine`, including `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA, `[TEST 8]` DFlash2 kernels, `[TEST 9]` asymmetric TP MoE split + bit-exact `AMD_TILE16_SWIZ` dim-0 & dim-1 slicing, `[TEST 10]` Dual-USB4 4-stream nonce pairing + F32/BF16 AllReduce + 10× HIP Graph replay + fused HC-Norm-Q8 + 4 MiB host-direct CRC sync, `[TEST 11]` universal MIT Jinja2 chat-template engine across Llama3 / Mistral / Gemma / DeepSeek / ChatML + real embedded GGUF templates, `[TEST 12]` `GQA=12` WMMA FA2 + Split-KV F16/Q8_0, Wave32-direct DFlash2 Split-KV, and sharded GPU Penalty + Top-K parity, `[TEST 13]` Split-KV incremental FA2, dynamic-meta DFlash2 HIP Graph multi-context replay, work-stealing parallel NVMe LRU cache + async prefetch, and Hybrid N-gram `K=12/15` bucket snapping, and `[TEST 14]` bit-exact `0.00e+00` SWAR `Q6_0_ROCMFPX` 64-code decoder, 4-warp zero-inner-sync K4 INT8-WMMA (`Q6_0_ROCMFPX` & `Q4_0_ROCMI4`), fused HC-320 (RDNA4 WMMA & portable Wave32), hybrid asymmetric `Q2_0_ROCME8`+`Q4_0_ROCMI4` MoE+Shared-Expert fusion, and zero-sync `dflash2_inject_context` HIP Graph parity). Also multi-architecture compile-verified across `gfx1030`, `gfx1100`, `gfx1150`, and `gfx1201`.
 
 ---
 
@@ -626,7 +626,7 @@ src/
   server.cpp                 # POSIX HTTP/1.1 + SSE server, GPU telemetry, HF downloader, upload & quantizer jobs
   quantize.cpp               # Standalone rocmfpx-quantize CLI (GGUF/BF16 -> pre-swizzled .safetensors)
   cli.cpp                    # CLI entrypoint
-  tests.cpp                  # 13-test verification suite (incl. ROCME8/FP2/FP6, DFlash2 Graph, Split-KV FA2, NVMe, USB4, Jinja2)
+  tests.cpp                  # 14-test verification suite (incl. SWAR FP6, K4 WMMA, HC-320, hybrid Shexp, DFlash2 Graph, Split-KV FA2, NVMe, USB4, Jinja2)
 scripts/
   usb4-setup.sh              # Configure Linux 7.2+ thunderbolt_stream (/dev/tbstream*) or Linux 6.x USB4 IP links
   usb4-pair.sh               # 2-node SSH pair launcher for Dual-USB4 distributed TP=2

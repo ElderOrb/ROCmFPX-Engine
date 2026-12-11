@@ -322,11 +322,16 @@ struct RankState {
         float *       d_hproj          = nullptr; // [16, rank]
         int32_t *     d_topk_ids       = nullptr; // [16, 32]
         float *       d_topk_vals      = nullptr; // [16, 32]
-        // Dynamic metadata [pos_start, ctx_len, ring_valid_from, 0] + captured HIP Graphs per block size B <= 16
-        int32_t *     d_dyn_meta       = nullptr;
-        hipGraphExec_t graph_exec[17]  = {};
-        bool          graph_tried[17]  = {};
-        int           graph_hits[17]   = {};
+        // Dynamic metadata [pos_start, ctx_len, ring_valid_from, inject_pos] + captured HIP Graphs per B / inject N <= 16
+        int32_t *     d_dyn_meta             = nullptr;
+        int32_t *     h_dyn_meta             = nullptr; // Pinned host staging [3] + 16-slot inject pos ring [3..18]
+        int           inject_ring_idx        = 0;
+        hipGraphExec_t graph_exec[17]        = {};
+        bool          graph_tried[17]        = {};
+        int           graph_hits[17]         = {};
+        hipGraphExec_t inject_graph_exec[17] = {};
+        bool          inject_graph_tried[17] = {};
+        int           inject_graph_hits[17]  = {};
     };
     bool         has_dflash2 = false;
     DFlash2State dflash2;
