@@ -41,6 +41,11 @@ jobs:
             --index-url https://stable.repo.amd.com/rocm/whl-next/ `
             "rocm[libraries,devel]"
 
+      # pip ships the devel package compressed (kpack); init expands it into place.
+      - name: Initialize ROCm SDK
+        shell: pwsh
+        run: C:\rocm-venv\Scripts\rocm-sdk.exe init
+
       # Puts cl.exe / link.exe on PATH; the HIP toolchain needs the MSVC linker.
       - uses: ilammy/msvc-dev-cmd@v1
         with:
