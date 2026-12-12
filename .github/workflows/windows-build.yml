@@ -54,6 +54,8 @@ jobs:
           # so forward slashes are mandatory (backslashes break the escaping).
           $sp = $sp.Replace('\', '/')
           Write-Host "ROCm site-packages: $sp"
+          Get-ChildItem "$sp/_rocm_sdk_devel" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          Get-ChildItem "$sp" -Recurse -Filter "hip-lang-config.cmake" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
           cmake -S . -B build-win -G Ninja `
             -DCMAKE_HIP_COMPILER="$sp/_rocm_sdk_core/lib/llvm/bin/clang++.exe" `
             -DCMAKE_CXX_COMPILER="$sp/_rocm_sdk_core/lib/llvm/bin/clang++.exe" `
